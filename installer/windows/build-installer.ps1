@@ -134,7 +134,7 @@ try {
     Compress-Archive -Path (Join-Path $PortableDir "*") -DestinationPath $PortableZip -CompressionLevel Optimal
 
     Write-Host ""
-    Write-Host "==> Build complete! Output files in $DistDir:" -ForegroundColor Green
+    Write-Host "==> Build complete! Output files in ${DistDir}:" -ForegroundColor Green
     Get-ChildItem $DistDir | Format-Table Name, @{Name="Size (MB)"; Expression={[math]::Round($_.Length / 1MB, 2)}} -AutoSize
 }
 finally {
