@@ -55,7 +55,8 @@ jobs:
             $releaseType = "${{ inputs.release_type }}"
             $customTag = "${{ inputs.tag_name }}".Trim()
             if ($customTag) {
-              $tag = if ($customTag -match '^[vV]') -match '^[vV]') { "v" + $customTag.Substring(1) } else { "v$customTag" }
+              $cleanTag = $customTag.TrimStart('v', 'V')
+              $tag = "v$cleanTag"
             } else {
               $tag = "v$cargoVersion"
             }
@@ -70,8 +71,8 @@ jobs:
 
           $toolsMonth = (Get-Date).ToUniversalTime().ToString("yyyy-MM")
 
-          Write-Host "CargoVersionCargoVersion: $cargoVersion | ReleaseVersion: $releaseVersion | Tag: $tag | Publish: $publish | Prerelease: $prerelease | ToolsCache: $toolsMonth"
-          "cargo_versioncargo_version=$cargoVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "CargoVersion: $cargoVersion | ReleaseVersion: $releaseVersion | Tag: $tag | Publish: $publish | Prerelease: $prerelease | ToolsCache: $toolsMonth"
+          "cargo_version=$cargoVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "version=$releaseVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "publish=$publish" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
