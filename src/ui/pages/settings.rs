@@ -978,8 +978,9 @@ fn render_tool_row(
     let info = theme.colors.info;
 
     let tool = st.tool;
+    let is_installed = st.installed;
     let install_store = store_entity.clone();
-    let badge_color = if st.installed {
+    let badge_color = if is_installed {
         success
     } else if needs_restart {
         info
@@ -987,7 +988,7 @@ fn render_tool_row(
         warning
     };
 
-    let detail = if st.installed {
+    let detail = if is_installed {
         let ver = st.version.unwrap_or_else(|| "detected".to_string());
         let path_s = st
             .path
@@ -1000,7 +1001,7 @@ fn render_tool_row(
         st.hint.unwrap_or_default()
     };
 
-    let state_key = if st.installed {
+    let state_key = if is_installed {
         "installed"
     } else if needs_restart {
         "restart"
@@ -1051,7 +1052,7 @@ fn render_tool_row(
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(
-                                    if st.installed {
+                                    if is_installed {
                                         rust_i18n::t!("settings.tool_installed")
                                     } else if needs_restart {
                                         rust_i18n::t!("settings.tool_restart_required")
@@ -1072,7 +1073,7 @@ fn render_tool_row(
                     div()
                         .text_xs()
                         .text_color(if needs_restart { info } else { muted_fg })
-                        .when(st.installed, |d| d.truncate())
+                        .when(is_installed, |d| d.truncate())
                         .child(detail),
                 ),
         )
@@ -1087,7 +1088,7 @@ fn render_tool_row(
             .loading(is_busy)
             .disabled(needs_restart)
             .label(
-                if st.installed && tool == ExternalTool::YtDlp {
+                if is_installed {
                     rust_i18n::t!("settings.tool_update")
                 } else {
                     rust_i18n::t!("settings.tool_install")
@@ -1096,7 +1097,7 @@ fn render_tool_row(
             )
             .on_click(move |_ev, window, cx| {
                 if SystemProvisioner::requires_sudo_password(tool) {
-                    open_sudo_password_modal(install_store.clone(), tool, window, cx);
+                    open_sudo_password_modal(install_store.clone(), tool, is_installed, window, cx);
                 } else {
                     install_store.update(cx, |s, cx| s.install_tool(tool, cx));
                 }

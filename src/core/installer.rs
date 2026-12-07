@@ -23,7 +23,8 @@ pub(crate) fn configure_background_command(cmd: &mut Command) {
     }
 }
 
-/// Returns true for `winget install` exit codes indicating the package was installed or is already installed.
+/// Returns true for `winget install` / `winget upgrade` exit codes indicating the package was
+/// installed/upgraded or is already up to date.
 #[cfg(any(target_os = "windows", test))]
 fn is_winget_installed_exit_code(code: Option<i32>) -> bool {
     const UPDATE_NOT_APPLICABLE: i32 = 0x8A15_002B_u32 as i32;
@@ -32,6 +33,13 @@ fn is_winget_installed_exit_code(code: Option<i32>) -> bool {
         code,
         Some(0 | UPDATE_NOT_APPLICABLE | PACKAGE_ALREADY_INSTALLED)
     )
+}
+
+/// Returns true for the `winget upgrade` exit code indicating the package is not installed via winget.
+#[cfg(any(target_os = "windows", test))]
+fn is_winget_not_found_exit_code(code: Option<i32>) -> bool {
+    const NO_APPLICATIONS_FOUND: i32 = 0x8A15_0014_u32 as i32;
+    matches!(code, Some(NO_APPLICATIONS_FOUND))
 }
 
 /// External binary dependencies required for downloading, extracting, and muxing media.
@@ -69,7 +77,8 @@ impl ExternalTool {
     }
 }
 
-/// Supported Linux system package managers for installing `ffmpeg`.
+/// Supported Linux system package managers for installing or upgrading `ffmpeg`.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinuxPackageManager {
     Apt,
@@ -79,7 +88,9 @@ pub enum LinuxPackageManager {
     Apk,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl LinuxPackageManager {
+    #[cfg(target_os = "linux")]
     pub fn detect() -> Option<Self> {
         if which::which("apt-get").is_ok() {
             Some(Self::Apt)
@@ -96,7 +107,7 @@ impl LinuxPackageManager {
         }
     }
 
-    /// Human-readable command shown in the sudo confirmation popup.
+    /// Human-readable install command shown in the sudo confirmation popup.
     pub fn display_command(&self) -> &'static str {
         match self {
             Self::Apt => "sudo apt-get update && sudo apt-get install -y ffmpeg",
@@ -107,7 +118,18 @@ impl LinuxPackageManager {
         }
     }
 
-    /// Non-interactive shell snippet executed under `sudo -S -k -p "" sh -c <script>`.
+    /// Human-readable upgrade command shown in the sudo confirmation popup.
+    pub fn display_upgrade_command(&self) -> &'static str {
+        match self {
+            Self::Apt => "sudo apt-get update && sudo apt-get install -y ffmpeg",
+            Self::Dnf => "sudo dnf upgrade -y ffmpeg",
+            Self::Pacman => "sudo pacman -S --noconfirm ffmpeg",
+            Self::Zypper => "sudo zypper --non-interactive update ffmpeg",
+            Self::Apk => "sudo apk upgrade ffmpeg",
+        }
+    }
+
+    /// Non-interactive install shell snippet executed under `sudo -S -k -p "" sh -c <script>`.
     pub fn shell_install_script(&self) -> &'static str {
         match self {
             Self::Apt => {
@@ -117,6 +139,19 @@ impl LinuxPackageManager {
             Self::Pacman => "pacman -S --noconfirm ffmpeg",
             Self::Zypper => "zypper --non-interactive install ffmpeg",
             Self::Apk => "apk add ffmpeg",
+        }
+    }
+
+    /// Non-interactive upgrade shell snippet executed under `sudo -S -k -p "" sh -c <script>`.
+    pub fn shell_upgrade_script(&self) -> &'static str {
+        match self {
+            Self::Apt => {
+                "DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y ffmpeg"
+            }
+            Self::Dnf => "dnf upgrade -y ffmpeg",
+            Self::Pacman => "pacman -S --noconfirm ffmpeg",
+            Self::Zypper => "zypper --non-interactive update ffmpeg",
+            Self::Apk => "apk upgrade ffmpeg",
         }
     }
 }
@@ -183,14 +218,21 @@ impl SystemProvisioner {
         }
     }
 
-    /// Returns the detected Linux package manager command for displaying inside the sudo modal.
-    pub fn linux_ffmpeg_install_command() -> Option<&'static str> {
+    /// Returns the detected Linux package manager command for installing or updating `ffmpeg`.
+    pub fn linux_ffmpeg_command(is_update: bool) -> Option<&'static str> {
         #[cfg(target_os = "linux")]
         {
-            LinuxPackageManager::detect().map(|pm| pm.display_command())
+            LinuxPackageManager::detect().map(|pm| {
+                if is_update {
+                    pm.display_upgrade_command()
+                } else {
+                    pm.display_command()
+                }
+            })
         }
         #[cfg(not(target_os = "linux"))]
         {
+            let _ = is_update;
             None
         }
     }
@@ -227,7 +269,7 @@ impl SystemProvisioner {
                     "Click Install to download the latest standalone yt-dlp binary into Downtone's local bin folder.".to_string()
                 }
                 ExternalTool::Ffmpeg => {
-                    if let Some(cmd) = Self::linux_ffmpeg_install_command() {
+                    if let Some(cmd) = Self::linux_ffmpeg_command(false) {
                         format!("Click Install to run: {cmd}")
                     } else {
                         "Install via your package manager: sudo apt install ffmpeg / sudo pacman -S ffmpeg / sudo dnf install ffmpeg".to_string()
@@ -349,14 +391,19 @@ impl SystemProvisioner {
         Ok(target_path)
     }
 
-    async fn install_ffmpeg_platform(&self, sudo_password: Option<&str>) -> Result<()> {
+    async fn install_ffmpeg_platform(
+        &self,
+        is_update: bool,
+        sudo_password: Option<&str>,
+    ) -> Result<()> {
         #[cfg(target_os = "windows")]
         {
             let _ = sudo_password;
             if which::which("winget").is_ok() {
+                let subcmd = if is_update { "upgrade" } else { "install" };
                 let mut cmd = Command::new("winget");
                 cmd.args([
-                    "install",
+                    subcmd,
                     "-e",
                     "--id",
                     "Gyan.FFmpeg",
@@ -371,28 +418,40 @@ impl SystemProvisioner {
                 if status.success() || is_winget_installed_exit_code(status.code()) {
                     return Ok(());
                 }
+                if is_update && is_winget_not_found_exit_code(status.code()) {
+                    return Err(anyhow!(
+                        "ffmpeg is not managed by winget. Update it using the tool you installed it with (or run: winget install Gyan.FFmpeg)."
+                    ));
+                }
             }
-            return Err(anyhow!(
-                "Automatic ffmpeg install requires winget. Run: winget install Gyan.FFmpeg (then restart Downtone)"
-            ));
+            if is_update {
+                Err(anyhow!(
+                    "Automatic ffmpeg update requires winget. Run: winget upgrade Gyan.FFmpeg"
+                ))
+            } else {
+                Err(anyhow!(
+                    "Automatic ffmpeg install requires winget. Run: winget install Gyan.FFmpeg (then restart Downtone)"
+                ))
+            }
         }
 
         #[cfg(target_os = "macos")]
         {
             let _ = sudo_password;
+            let subcmd = if is_update { "upgrade" } else { "install" };
             if which::which("brew").is_ok() {
                 let status = Command::new("brew")
-                    .args(["install", "ffmpeg"])
+                    .args([subcmd, "ffmpeg"])
                     .status()
                     .await
-                    .context("failed to run brew install ffmpeg")?;
+                    .with_context(|| format!("failed to run brew {subcmd} ffmpeg"))?;
                 if status.success() {
                     return Ok(());
                 }
             }
-            return Err(anyhow!(
-                "Homebrew not found. Install ffmpeg via: brew install ffmpeg"
-            ));
+            Err(anyhow!(
+                "Homebrew not found or failed. Run: brew {subcmd} ffmpeg"
+            ))
         }
 
         #[cfg(target_os = "linux")]
@@ -403,7 +462,11 @@ impl SystemProvisioner {
                 ));
             };
 
-            let script = pm.shell_install_script();
+            let script = if is_update {
+                pm.shell_upgrade_script()
+            } else {
+                pm.shell_install_script()
+            };
             let is_root = std::env::var("USER").as_deref() == Ok("root");
 
             let output = if is_root {
@@ -557,7 +620,9 @@ impl DependencyProvisioner for SystemProvisioner {
                 }
             }
             ExternalTool::Ffmpeg => {
-                self.install_ffmpeg_platform(sudo_password).await?;
+                let is_update = self.resolve_binary(ExternalTool::Ffmpeg, config).is_some();
+                self.install_ffmpeg_platform(is_update, sudo_password)
+                    .await?;
             }
         }
         Ok(self.check_tool(tool, config).await)
@@ -591,12 +656,50 @@ mod tests {
     }
 
     #[test]
+    fn builds_non_interactive_linux_upgrade_commands() {
+        assert!(
+            LinuxPackageManager::Apt
+                .display_upgrade_command()
+                .contains("apt-get install -y ffmpeg")
+        );
+        assert!(
+            LinuxPackageManager::Apt
+                .shell_upgrade_script()
+                .contains("DEBIAN_FRONTEND=noninteractive")
+        );
+        assert_eq!(
+            LinuxPackageManager::Dnf.display_upgrade_command(),
+            "sudo dnf upgrade -y ffmpeg"
+        );
+        assert_eq!(
+            LinuxPackageManager::Dnf.shell_upgrade_script(),
+            "dnf upgrade -y ffmpeg"
+        );
+        assert_eq!(
+            LinuxPackageManager::Zypper.shell_upgrade_script(),
+            "zypper --non-interactive update ffmpeg"
+        );
+        assert_eq!(
+            LinuxPackageManager::Apk.shell_upgrade_script(),
+            "apk upgrade ffmpeg"
+        );
+    }
+
+    #[test]
     fn recognizes_winget_installed_exit_codes() {
         assert!(is_winget_installed_exit_code(Some(0)));
         assert!(is_winget_installed_exit_code(Some(0x8A15_002B_u32 as i32)));
         assert!(is_winget_installed_exit_code(Some(0x8A15_0061_u32 as i32)));
         assert!(!is_winget_installed_exit_code(Some(1)));
         assert!(!is_winget_installed_exit_code(None));
+    }
+
+    #[test]
+    fn recognizes_winget_not_found_exit_code() {
+        assert!(is_winget_not_found_exit_code(Some(0x8A15_0014_u32 as i32)));
+        assert!(!is_winget_not_found_exit_code(Some(0)));
+        assert!(!is_winget_not_found_exit_code(Some(0x8A15_002B_u32 as i32)));
+        assert!(!is_winget_not_found_exit_code(None));
     }
 
     #[cfg(target_os = "windows")]

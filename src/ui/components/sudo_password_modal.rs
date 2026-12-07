@@ -46,14 +46,15 @@ fn try_submit_sudo(
     true
 }
 
-/// Opens a masked password prompt dialog for installing system tools (e.g. `ffmpeg`) via `sudo`.
+/// Opens a masked password prompt dialog for installing or updating system tools (e.g. `ffmpeg`) via `sudo`.
 pub fn open_sudo_password_modal(
     store_entity: Entity<AppStore>,
     tool: ExternalTool,
+    is_update: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let command_preview = SystemProvisioner::linux_ffmpeg_install_command()
+    let command_preview = SystemProvisioner::linux_ffmpeg_command(is_update)
         .unwrap_or("sudo apt-get install -y ffmpeg")
         .to_string();
 
@@ -238,11 +239,8 @@ pub fn open_sudo_password_modal(
                             .primary()
                             .icon(Icon::new(IconName::ArrowDown))
                             .label(
-                                rust_i18n::t!(
-                                    "sudo_modal.submit",
-                                    tool = tool.display_name()
-                                )
-                                .to_string(),
+                                rust_i18n::t!("sudo_modal.submit", tool = tool.display_name())
+                                    .to_string(),
                             )
                             .on_click(move |_ev, window, cx| {
                                 try_submit_sudo(

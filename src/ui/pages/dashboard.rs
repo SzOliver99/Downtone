@@ -262,6 +262,7 @@ pub fn render_dashboard(store_entity: &Entity<AppStore>, cx: &App) -> impl IntoE
                                                 open_sudo_password_modal(
                                                     install_store.clone(),
                                                     tool,
+                                                    false,
                                                     window,
                                                     cx,
                                                 );
