@@ -443,24 +443,25 @@ fn build_windows_updater_script(
 
     let install_block = match kind {
         UpdateAssetKind::WindowsInstaller => format!(
-            r#"$proc = Start-Process -FilePath $assetPath -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS' -Wait -PassThru
-Start-Sleep -Milliseconds 400
-if (Test-Path $exePath) {{
-    Start-Process -FilePath $exePath
-}} else {{
-    $fallback = Join-Path $env:LOCALAPPDATA 'Programs\Downtone\downtone.exe'
-    if (Test-Path $fallback) {{
-        Start-Process -FilePath $fallback
-    }}
+            r#"Write-UpdateLog "Running installer: $assetPath"
+$proc = Start-Process -FilePath $assetPath -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS','/FORCECLOSEAPPLICATIONS' -Wait -PassThru
+Write-UpdateLog "Installer exited with code $($proc.ExitCode)"
+Start-Sleep -Milliseconds 500
+$launchTarget = if (Test-Path $exePath) {{ $exePath }} else {{ Join-Path $env:LOCALAPPDATA 'Programs\Downtone\downtone.exe' }}
+if (Test-Path $launchTarget) {{
+    Write-UpdateLog "Relaunching: $launchTarget"
+    Start-Process -FilePath $launchTarget -WorkingDirectory (Split-Path -Parent $launchTarget)
 }}"#
         ),
         UpdateAssetKind::WindowsPortableZip => format!(
-            r#"$extractDir = Join-Path ([System.IO.Path]::GetDirectoryName($assetPath)) ('extract-' + [System.Guid]::NewGuid().ToString('N'))
+            r#"Write-UpdateLog "Extracting portable zip: $assetPath"
+$extractDir = Join-Path ([System.IO.Path]::GetDirectoryName($assetPath)) ('extract-' + [System.Guid]::NewGuid().ToString('N'))
 Expand-Archive -Path $assetPath -DestinationPath $extractDir -Force
 Copy-Item -Path (Join-Path $extractDir '*') -Destination {exe_dir_q} -Recurse -Force
 Remove-Item -Recurse -Force $extractDir -ErrorAction SilentlyContinue
 if (Test-Path $exePath) {{
-    Start-Process -FilePath $exePath
+    Write-UpdateLog "Relaunching: $exePath"
+    Start-Process -FilePath $exePath -WorkingDirectory (Split-Path -Parent $exePath)
 }}"#
         ),
         UpdateAssetKind::ReleasePageOnly => String::new(),
@@ -471,18 +472,29 @@ if (Test-Path $exePath) {{
 $appPid = {pid}
 $exePath = {exe_q}
 $assetPath = {asset_q}
+$logPath = Join-Path ([System.IO.Path]::GetDirectoryName($assetPath)) 'update.log'
 
-for ($i = 0; $i -lt 60; $i++) {{
-    if (-not (Get-Process -Id $appPid -ErrorAction SilentlyContinue)) {{
-        break
-    }}
-    Start-Sleep -Milliseconds 500
+function Write-UpdateLog([string]$msg) {{
+    $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+    Add-Content -Path $logPath -Value "[$ts] $msg" -ErrorAction SilentlyContinue
 }}
 
-{install_block}
+try {{
+    Write-UpdateLog "Updater started (waiting for PID $appPid)"
+    for ($i = 0; $i -lt 60; $i++) {{
+        if (-not (Get-Process -Id $appPid -ErrorAction SilentlyContinue)) {{
+            break
+        }}
+        Start-Sleep -Milliseconds 500
+    }}
 
-Remove-Item -Force $assetPath -ErrorAction SilentlyContinue
-Remove-Item -Force $MyInvocation.MyCommand.Path -ErrorAction SilentlyContinue
+    {install_block}
+}} catch {{
+    Write-UpdateLog "Update failed: $($_.Exception.Message)"
+}} finally {{
+    Remove-Item -Force $assetPath -ErrorAction SilentlyContinue
+    Remove-Item -Force $MyInvocation.MyCommand.Path -ErrorAction SilentlyContinue
+}}
 "#
     )
 }
@@ -490,23 +502,24 @@ Remove-Item -Force $MyInvocation.MyCommand.Path -ErrorAction SilentlyContinue
 #[cfg(target_os = "windows")]
 fn spawn_detached_powershell(script_path: &Path) -> Result<()> {
     use std::os::windows::process::CommandExt;
+    // Note: Do NOT combine CREATE_NO_WINDOW with DETACHED_PROCESS — Windows PowerShell 5.1
+    // exits immediately without running the script when both flags are set together.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
-    std::process::Command::new("powershell")
+    std::process::Command::new("powershell.exe")
         .args([
             "-NoProfile",
+            "-NonInteractive",
             "-ExecutionPolicy",
             "Bypass",
-            "-WindowStyle",
-            "Hidden",
             "-File",
         ])
         .arg(script_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
         .spawn()
         .context("failed to launch detached PowerShell updater")?;
     Ok(())
@@ -807,5 +820,38 @@ mod tests {
         assert!(script.contains("$appPid = 4242"));
         assert!(script.contains("O''Connor"));
         assert!(script.contains("/VERYSILENT"));
+        assert!(script.contains("update.log"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn spawns_detached_powershell_and_runs_script() {
+        let dir = std::env::temp_dir().join(format!("downtone_ps_spawn_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("marker.txt");
+        let script = dir.join("run.ps1");
+        let marker_q = ps_single_quote(&marker.to_string_lossy());
+        std::fs::write(
+            &script,
+            format!("Set-Content -Path {marker_q} -Value 'ran-ok' -NoNewline\r\n"),
+        )
+        .unwrap();
+
+        spawn_detached_powershell(&script).unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut content = String::new();
+        while std::time::Instant::now() < deadline {
+            if let Ok(s) = std::fs::read_to_string(&marker)
+                && !s.is_empty()
+            {
+                content = s;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(content, "ran-ok");
     }
 }
