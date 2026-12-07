@@ -9,6 +9,9 @@
 .PARAMETER SkipCargoBuild
     Reuses an existing target\release\downtone.exe instead of running `cargo build --release`.
 
+.PARAMETER Version
+    Optional version override (e.g. 0.1.1 or v0.1.1). Defaults to the version in Cargo.toml.
+
 .PARAMETER ToolsCacheDir
     Optional directory to cache downloaded yt-dlp.exe / ffmpeg.exe / ffprobe.exe across builds.
 
@@ -21,6 +24,7 @@
 param(
     [switch]$BundleTools,
     [switch]$SkipCargoBuild,
+    [string]$Version = "",
     [string]$ToolsCacheDir = ""
 )
 
@@ -103,12 +107,16 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 Push-Location $RepoRoot
 
 try {
-    # 1. Read package version from Cargo.toml
-    $CargoToml = Get-Content (Join-Path $RepoRoot "Cargo.toml") -Raw
-    if ($CargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
-        $Version = $Matches[1]
+    # 1. Resolve package version (CLI override or Cargo.toml)
+    if ($Version.Trim()) {
+        $Version = $Version.Trim().TrimStart('v', 'V')
     } else {
-        throw "Could not parse package version from Cargo.toml"
+        $CargoToml = Get-Content (Join-Path $RepoRoot "Cargo.toml") -Raw
+        if ($CargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $Version = $Matches[1]
+        } else {
+            throw "Could not parse package version from Cargo.toml"
+        }
     }
     Write-Host "==> Building Downtone v$Version for Windows (x64)" -ForegroundColor Cyan
 

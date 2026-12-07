@@ -15,7 +15,7 @@ on:
           - "prerelease"
           - "artifact-only"
       tag_name:
-        description: "Optional tag (defaults to v<Cargo.toml version>)"
+        description: "Optional version/tag (e.g. v0.1.1; defaults to v<Cargo.toml version>)"
         type: string
         required: false
         default: ""
@@ -55,7 +55,7 @@ jobs:
             $releaseType = "${{ inputs.release_type }}"
             $customTag = "${{ inputs.tag_name }}".Trim()
             if ($customTag) {
-              $tag = if ($customTag.StartsWith("v")) { $customTag } else { "v$customTag" }
+              $tag = if ($customTag -match '^[vV]') -match '^[vV]') { "v" + $customTag.Substring(1) } else { "v$customTag" }
             } else {
               $tag = "v$cargoVersion"
             }
@@ -63,10 +63,16 @@ jobs:
             $prerelease = if ($releaseType -eq "prerelease" -or $tag -match '-') { "true" } else { "false" }
           }
 
+          $releaseVersion = $tag.TrimStart('v', 'V')
+          if ($releaseVersion -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Release tag '$tag' must be a valid SemVer version (e.g. v0.1.1 or v0.2.0-beta.1)"
+          }
+
           $toolsMonth = (Get-Date).ToUniversalTime().ToString("yyyy-MM")
 
-          Write-Host "Version: $cargoVersion | Tag: $tag | Publish: $publish | Prerelease: $prerelease | ToolsCache: $toolsMonth"
-          "version=$cargoVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "CargoVersionCargoVersion: $cargoVersion | ReleaseVersion: $releaseVersion | Tag: $tag | Publish: $publish | Prerelease: $prerelease | ToolsCache: $toolsMonth"
+          "cargo_versioncargo_version=$cargoVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$releaseVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "publish=$publish" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "prerelease=$prerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -81,6 +87,41 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: "windows-release"
+
+      - name: Sync release version into Cargo.toml & Cargo.lock
+        if: ${{ steps.release_meta.outputs.version != steps.release_meta.outputs.cargo_version }}
+        shell: pwsh
+        run: |
+          $releaseVersion = "${{ steps.release_meta.outputs.version }}"
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+          $tomlPath = (Resolve-Path Cargo.toml).Path
+          $cargoToml = Get-Content $tomlPath -Raw
+          $tomlRx = [regex]'(?ms)(\[package\]\r?\n.*?^version\s*=\s*")([^"]+)(")'
+          $updatedToml = $tomlRx.Replace(
+            $cargoToml,
+            { param($m) $m.Groups[1].Value + $releaseVersion + $m.Groups[3].Value },
+            1
+          )
+          if ($updatedToml -eq $cargoToml) {
+            throw "Failed to update version in Cargo.toml to $releaseVersion"
+          }
+          [System.IO.File]::WriteAllText($tomlPath, $updatedToml, $utf8NoBom)
+
+          $lockPath = (Resolve-Path Cargo.lock).Path
+          $cargoLock = Get-Content $lockPath -Raw
+          $lockRx = [regex]'(?m)(name\s*=\s*"downtone"\r?\nversion\s*=\s*")([^"]+)(")'
+          $updatedLock = $lockRx.Replace(
+            $cargoLock,
+            { param($m) $m.Groups[1].Value + $releaseVersion + $m.Groups[3].Value },
+            1
+          )
+          if ($updatedLock -eq $cargoLock) {
+            throw "Failed to update downtone version in Cargo.lock to $releaseVersion"
+          }
+          [System.IO.File]::WriteAllText($lockPath, $updatedLock, $utf8NoBom)
+
+          Write-Host "Synced Cargo.toml and Cargo.lock to version $releaseVersion"
 
       - name: Run unit tests (release profile)
         run: cargo test --release --locked
@@ -110,13 +151,13 @@ jobs:
       - name: Build lightweight installer (no bundled tools)
         shell: pwsh
         run: |
-          .\installer\windows\build-installer.ps1 -SkipCargoBuild
+          .\installer\windows\build-installer.ps1 -SkipCargoBuild -Version "${{ steps.release_meta.outputs.version }}"
 
       - name: Build full installer (with bundled yt-dlp.exe & ffmpeg.exe)
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.bundle_tools }}
         shell: pwsh
         run: |
-          .\installer\windows\build-installer.ps1 -SkipCargoBuild -BundleTools -ToolsCacheDir installer\windows\tools-cache
+          .\installer\windows\build-installer.ps1 -SkipCargoBuild -BundleTools -Version "${{ steps.release_meta.outputs.version }}" -ToolsCacheDir installer\windows\tools-cache
 
       - name: Generate SHA256 checksums
         shell: pwsh
