@@ -36,7 +36,6 @@ winresource = "0.1"
 
 [profile.release]
 lto = "thin"
-codegen-units = 1
 strip = "symbols"
 
 [package.metadata.i18n]

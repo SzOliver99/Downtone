@@ -1,3 +1,4 @@
 /target
 /dist
 /installer/windows/staging
+/installer/windows/tools-cache

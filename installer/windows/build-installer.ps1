@@ -9,6 +9,9 @@
 .PARAMETER SkipCargoBuild
     Reuses an existing target\release\downtone.exe instead of running `cargo build --release`.
 
+.PARAMETER ToolsCacheDir
+    Optional directory to cache downloaded yt-dlp.exe / ffmpeg.exe / ffprobe.exe across builds.
+
 .EXAMPLE
     .\installer\windows\build-installer.ps1
 .EXAMPLE
@@ -17,10 +20,84 @@
 [CmdletBinding()]
 param(
     [switch]$BundleTools,
-    [switch]$SkipCargoBuild
+    [switch]$SkipCargoBuild,
+    [string]$ToolsCacheDir = ""
 )
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+
+function Invoke-FastDownload {
+    param(
+        [Parameter(Mandatory = $true)][string]$Uri,
+        [Parameter(Mandatory = $true)][string]$OutFile
+    )
+    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+    if ($curl) {
+        & $curl.Source -fsSL --retry 3 --retry-delay 2 -o $OutFile $Uri
+        if ($LASTEXITCODE -ne 0) {
+            throw "curl.exe failed to download $Uri (exit code $LASTEXITCODE)"
+        }
+    } else {
+        Invoke-WebRequest -Uri $Uri -OutFile $OutFile
+    }
+}
+
+function Expand-FastZip {
+    param(
+        [Parameter(Mandatory = $true)][string]$ZipPath,
+        [Parameter(Mandatory = $true)][string]$DestinationPath
+    )
+    New-Item -ItemType Directory -Force -Path $DestinationPath | Out-Null
+    $sevenZip = Get-Command 7z -ErrorAction SilentlyContinue
+    if ($sevenZip) {
+        & $sevenZip.Source x -y "-o$DestinationPath" $ZipPath | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "7z failed to extract $ZipPath (exit code $LASTEXITCODE)"
+        }
+    } elseif (Get-Command tar.exe -ErrorAction SilentlyContinue) {
+        & tar.exe -xf $ZipPath -C $DestinationPath
+        if ($LASTEXITCODE -ne 0) {
+            throw "tar.exe failed to extract $ZipPath (exit code $LASTEXITCODE)"
+        }
+    } else {
+        Expand-Archive -Path $ZipPath -DestinationPath $DestinationPath -Force
+    }
+}
+
+function New-FastZip {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourceDir,
+        [Parameter(Mandatory = $true)][string]$DestinationZip
+    )
+    if (Test-Path $DestinationZip) {
+        Remove-Item -Force $DestinationZip
+    }
+    $sevenZip = Get-Command 7z -ErrorAction SilentlyContinue
+    if ($sevenZip) {
+        Push-Location $SourceDir
+        try {
+            & $sevenZip.Source a -tzip -mx=5 -mmt=on $DestinationZip "*" | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                throw "7z failed to create $DestinationZip (exit code $LASTEXITCODE)"
+            }
+        } finally {
+            Pop-Location
+        }
+    } elseif (Get-Command tar.exe -ErrorAction SilentlyContinue) {
+        Push-Location $SourceDir
+        try {
+            & tar.exe -a -c -f $DestinationZip *
+            if ($LASTEXITCODE -ne 0) {
+                throw "tar.exe failed to create $DestinationZip (exit code $LASTEXITCODE)"
+            }
+        } finally {
+            Pop-Location
+        }
+    } else {
+        Compress-Archive -Path (Join-Path $SourceDir "*") -DestinationPath $DestinationZip -CompressionLevel Fastest
+    }
+}
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 Push-Location $RepoRoot
@@ -48,7 +125,7 @@ try {
         throw "Expected release binary at $ExePath"
     }
 
-    # 3. Optionally download and stage yt-dlp.exe + ffmpeg.exe
+    # 3. Optionally download (or restore from cache) and stage yt-dlp.exe + ffmpeg.exe
     $StagingDir = Join-Path $PSScriptRoot "staging"
     $StagingBinDir = Join-Path $StagingDir "bin"
     if (Test-Path $StagingDir) {
@@ -58,31 +135,55 @@ try {
     if ($BundleTools) {
         New-Item -ItemType Directory -Force -Path $StagingBinDir | Out-Null
 
-        $YtDlpDest = Join-Path $StagingBinDir "yt-dlp.exe"
-        Write-Host "==> Downloading latest yt-dlp.exe..." -ForegroundColor Cyan
-        Invoke-WebRequest `
-            -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" `
-            -OutFile $YtDlpDest
-
-        $FfmpegZip = Join-Path $StagingDir "ffmpeg-release-essentials.zip"
-        $FfmpegExtract = Join-Path $StagingDir "ffmpeg-extract"
-        Write-Host "==> Downloading latest ffmpeg essentials (Windows x64)..." -ForegroundColor Cyan
-        Invoke-WebRequest `
-            -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" `
-            -OutFile $FfmpegZip
-
-        Expand-Archive -Path $FfmpegZip -DestinationPath $FfmpegExtract -Force
-        $FfmpegExe = Get-ChildItem -Path $FfmpegExtract -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
-        $FfprobeExe = Get-ChildItem -Path $FfmpegExtract -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
-        if (-not $FfmpegExe) {
-            throw "ffmpeg.exe not found inside downloaded archive"
+        $ResolvedCacheDir = if ($ToolsCacheDir) {
+            if ([System.IO.Path]::IsPathRooted($ToolsCacheDir)) {
+                $ToolsCacheDir
+            } else {
+                Join-Path $RepoRoot $ToolsCacheDir
+            }
+        } else {
+            ""
         }
-        Copy-Item $FfmpegExe.FullName (Join-Path $StagingBinDir "ffmpeg.exe")
-        if ($FfprobeExe) {
-            Copy-Item $FfprobeExe.FullName (Join-Path $StagingBinDir "ffprobe.exe")
+
+        $CacheHit = $ResolvedCacheDir -and
+            (Test-Path (Join-Path $ResolvedCacheDir "yt-dlp.exe")) -and
+            (Test-Path (Join-Path $ResolvedCacheDir "ffmpeg.exe"))
+
+        if ($CacheHit) {
+            Write-Host "==> Reusing cached yt-dlp.exe and ffmpeg.exe from $ResolvedCacheDir" -ForegroundColor Cyan
+            Copy-Item (Join-Path $ResolvedCacheDir "*") $StagingBinDir -Force
+        } else {
+            $YtDlpDest = Join-Path $StagingBinDir "yt-dlp.exe"
+            Write-Host "==> Downloading latest yt-dlp.exe..." -ForegroundColor Cyan
+            Invoke-FastDownload `
+                -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" `
+                -OutFile $YtDlpDest
+
+            $FfmpegZip = Join-Path $StagingDir "ffmpeg-release-essentials.zip"
+            $FfmpegExtract = Join-Path $StagingDir "ffmpeg-extract"
+            Write-Host "==> Downloading latest ffmpeg essentials (Windows x64)..." -ForegroundColor Cyan
+            Invoke-FastDownload `
+                -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" `
+                -OutFile $FfmpegZip
+
+            Expand-FastZip -ZipPath $FfmpegZip -DestinationPath $FfmpegExtract
+            $FfmpegExe = Get-ChildItem -Path $FfmpegExtract -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+            $FfprobeExe = Get-ChildItem -Path $FfmpegExtract -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
+            if (-not $FfmpegExe) {
+                throw "ffmpeg.exe not found inside downloaded archive"
+            }
+            Copy-Item $FfmpegExe.FullName (Join-Path $StagingBinDir "ffmpeg.exe")
+            if ($FfprobeExe) {
+                Copy-Item $FfprobeExe.FullName (Join-Path $StagingBinDir "ffprobe.exe")
+            }
+            Remove-Item -Force $FfmpegZip
+            Remove-Item -Recurse -Force $FfmpegExtract
+
+            if ($ResolvedCacheDir) {
+                New-Item -ItemType Directory -Force -Path $ResolvedCacheDir | Out-Null
+                Copy-Item (Join-Path $StagingBinDir "*") $ResolvedCacheDir -Force
+            }
         }
-        Remove-Item -Force $FfmpegZip
-        Remove-Item -Recurse -Force $FfmpegExtract
     }
 
     # 4. Locate Inno Setup Compiler (ISCC.exe)
@@ -128,10 +229,7 @@ try {
         Copy-Item -Recurse $StagingBinDir (Join-Path $PortableDir "bin")
     }
     $PortableZip = Join-Path $DistDir $PortableName
-    if (Test-Path $PortableZip) {
-        Remove-Item -Force $PortableZip
-    }
-    Compress-Archive -Path (Join-Path $PortableDir "*") -DestinationPath $PortableZip -CompressionLevel Optimal
+    New-FastZip -SourceDir $PortableDir -DestinationZip $PortableZip
 
     Write-Host ""
     Write-Host "==> Build complete! Output files in ${DistDir}:" -ForegroundColor Green

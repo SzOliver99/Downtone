@@ -63,11 +63,14 @@ jobs:
             $prerelease = if ($releaseType -eq "prerelease" -or $tag -match '-') { "true" } else { "false" }
           }
 
-          Write-Host "Version: $cargoVersion | Tag: $tag | Publish: $publish | Prerelease: $prerelease"
+          $toolsMonth = (Get-Date).ToUniversalTime().ToString("yyyy-MM")
+
+          Write-Host "Version: $cargoVersion | Tag: $tag | Publish: $publish | Prerelease: $prerelease | ToolsCache: $toolsMonth"
           "version=$cargoVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "publish=$publish" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "prerelease=$prerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tools_month=$toolsMonth" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -76,9 +79,11 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "windows-release"
 
-      - name: Run unit tests
-        run: cargo test
+      - name: Run unit tests (release profile)
+        run: cargo test --release --locked
 
       - name: Build Windows release binary
         run: cargo build --release --locked
@@ -95,6 +100,13 @@ jobs:
             choco install innosetup -y --no-progress
           }
 
+      - name: Cache bundled yt-dlp & ffmpeg binaries
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.bundle_tools }}
+        uses: actions/cache@v4
+        with:
+          path: installer/windows/tools-cache
+          key: windows-bundled-tools-${{ steps.release_meta.outputs.tools_month }}
+
       - name: Build lightweight installer (no bundled tools)
         shell: pwsh
         run: |
@@ -104,7 +116,7 @@ jobs:
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.bundle_tools }}
         shell: pwsh
         run: |
-          .\installer\windows\build-installer.ps1 -SkipCargoBuild -BundleTools
+          .\installer\windows\build-installer.ps1 -SkipCargoBuild -BundleTools -ToolsCacheDir installer\windows\tools-cache
 
       - name: Generate SHA256 checksums
         shell: pwsh
@@ -123,6 +135,7 @@ jobs:
         with:
           name: downtone-windows-x64
           path: dist/*
+          compression-level: 0
           if-no-files-found: error
 
       - name: Publish GitHub Release
