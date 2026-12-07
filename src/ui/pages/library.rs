@@ -11,6 +11,7 @@ use crate::core::models::{
     ByteFormat, DownloadFormat, DownloadOptions, DownloadQuality, DurationFormat, MediaKind,
 };
 use crate::core::service::EngineCommand;
+use crate::ui::motion::{PANEL_ENTRANCE_MS, fade_slide_in};
 use crate::ui::state::{AppRoute, AppStore, LibraryFilter};
 
 const LIBRARY_ROW_HEIGHT: f32 = 64.0;
@@ -81,8 +82,9 @@ pub fn render_library(store_entity: &Entity<AppStore>, cx: &App) -> impl IntoEle
                                 .small()
                                 .label(rust_i18n::t!("library.filter_all").to_string())
                                 .on_click(move |_ev, _window, cx| {
-                                    filter_all_store
-                                        .update(cx, |s, cx| s.set_library_filter(LibraryFilter::All, cx));
+                                    filter_all_store.update(cx, |s, cx| {
+                                        s.set_library_filter(LibraryFilter::All, cx)
+                                    });
                                 });
                             if filter == LibraryFilter::All {
                                 btn.primary()
@@ -140,44 +142,49 @@ pub fn render_library(store_entity: &Entity<AppStore>, cx: &App) -> impl IntoEle
         )
         // Virtualized Content List or Empty State
         .child(if filtered_indices.is_empty() {
-            div()
-                .w_full()
-                .py(px(64.0))
-                .px_6()
-                .rounded(px(12.0))
-                .bg(table_bg)
-                .border_1()
-                .border_color(border)
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .child(
-                    div()
-                        .size(px(48.0))
-                        .rounded(px(12.0))
-                        .bg(muted)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(muted_fg)
-                        .child(Icon::new(IconName::FolderOpen).size(px(22.0))),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(fg)
-                        .child(rust_i18n::t!("library.empty_title").to_string()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(muted_fg)
-                        .child(rust_i18n::t!("library.empty_desc").to_string()),
-                )
-                .into_any_element()
+            fade_slide_in(
+                div()
+                    .w_full()
+                    .py(px(64.0))
+                    .px_6()
+                    .rounded(px(12.0))
+                    .bg(table_bg)
+                    .border_1()
+                    .border_color(border)
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .size(px(48.0))
+                            .rounded(px(12.0))
+                            .bg(muted)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(muted_fg)
+                            .child(Icon::new(IconName::FolderOpen).size(px(22.0))),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(fg)
+                            .child(rust_i18n::t!("library.empty_title").to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child(rust_i18n::t!("library.empty_desc").to_string()),
+                    ),
+                SharedString::from(format!("library-empty-state-{filter:?}")),
+                14.0,
+                PANEL_ENTRANCE_MS,
+            )
+            .into_any_element()
         } else {
             let row_count = filtered_indices.len();
             div()
@@ -283,8 +290,7 @@ pub fn render_library(store_entity: &Entity<AppStore>, cx: &App) -> impl IntoEle
                                                             progress_bar
                                                         })
                                                         .child(if is_video {
-                                                            Icon::new(IconName::Play)
-                                                                .size(px(16.0))
+                                                            Icon::new(IconName::Play).size(px(16.0))
                                                         } else {
                                                             Icon::new(AssetIcon::AudioLines)
                                                                 .size(px(16.0))
@@ -454,12 +460,11 @@ pub fn render_library(store_entity: &Entity<AppStore>, cx: &App) -> impl IntoEle
                                                         rust_i18n::t!("library.delete").to_string(),
                                                     )
                                                     .on_click(move |_ev, _window, cx| {
-                                                        delete_store
-                                                            .read(cx)
-                                                            .orchestrator
-                                                            .send(EngineCommand::DeleteHistoryItem(
+                                                        delete_store.read(cx).orchestrator.send(
+                                                            EngineCommand::DeleteHistoryItem(
                                                                 entry_id,
-                                                            ));
+                                                            ),
+                                                        );
                                                     }),
                                                 ),
                                         ),

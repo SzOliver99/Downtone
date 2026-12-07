@@ -14,6 +14,9 @@ use crate::core::models::{
     QueueItem, QueueStatus, ResolvedTrack, StorageStats,
 };
 use crate::core::storage::{HistoryRepository, QueueRepository};
+use crate::core::updater::{
+    UpdateApplyOutcome, UpdateInfo, check_for_update, download_and_apply_update,
+};
 
 /// Wrapper for sensitive passwords that redacts its value in `Debug` output and zeroes memory on drop.
 #[derive(Clone)]
@@ -89,6 +92,9 @@ pub enum EngineCommand {
         sudo_password: Option<SecretPassword>,
     },
     RefreshStorage,
+    #[allow(dead_code)]
+    CheckForUpdates,
+    InstallAppUpdate(UpdateInfo),
 }
 
 /// Events emitted by the background orchestrator to the GPUI UI layer.
@@ -121,6 +127,10 @@ pub enum EngineEvent {
         status: Result<ToolStatus, String>,
     },
     StorageUpdated(StorageStats),
+    AppUpdateAvailable(UpdateInfo),
+    AppUpdateReadyToRestart,
+    AppUpdateOpenedPage(String),
+    AppUpdateFailed(String),
     Notice {
         level: NoticeLevel,
         message: String,
@@ -456,6 +466,24 @@ where
                 let stats = compute_storage_stats(&dir).await;
                 self.emit(EngineEvent::StorageUpdated(stats)).await;
             }
+            EngineCommand::CheckForUpdates => {
+                if let Ok(Some(info)) = check_for_update().await {
+                    self.emit(EngineEvent::AppUpdateAvailable(info)).await;
+                }
+            }
+            EngineCommand::InstallAppUpdate(info) => match download_and_apply_update(&info).await {
+                Ok(UpdateApplyOutcome::RestartingViaUpdater) => {
+                    self.emit(EngineEvent::AppUpdateReadyToRestart).await;
+                }
+                Ok(UpdateApplyOutcome::OpenedReleasePage) => {
+                    self.emit(EngineEvent::AppUpdateOpenedPage(info.version))
+                        .await;
+                }
+                Err(err) => {
+                    self.emit(EngineEvent::AppUpdateFailed(err.to_string()))
+                        .await;
+                }
+            },
         }
     }
 
@@ -481,8 +509,13 @@ where
             let cfg = self.config.read().await.clone();
             match self.engine.inspect_url(&url, &cfg).await {
                 Ok(tracks) if !tracks.is_empty() => {
-                    self.handle_enqueue_tracks(tracks, options, start_immediately, force_redownload)
-                        .await;
+                    self.handle_enqueue_tracks(
+                        tracks,
+                        options,
+                        start_immediately,
+                        force_redownload,
+                    )
+                    .await;
                     return;
                 }
                 Ok(_) => {}
@@ -579,7 +612,9 @@ where
         if skipped > 0 {
             self.emit(EngineEvent::Notice {
                 level: NoticeLevel::Info,
-                message: format!("Skipped {skipped} duplicate item(s) already in queue or library."),
+                message: format!(
+                    "Skipped {skipped} duplicate item(s) already in queue or library."
+                ),
             })
             .await;
         }
@@ -737,8 +772,7 @@ where
             let last_emit = Arc::new(std::sync::Mutex::new(None::<Instant>));
 
             let on_progress = Arc::new(move |update: ProgressUpdate| {
-                let important =
-                    update.status == QueueStatus::Processing || update.percent >= 100.0;
+                let important = update.status == QueueStatus::Processing || update.percent >= 100.0;
                 if !important {
                     let mut guard = last_emit.lock().unwrap();
                     let now = Instant::now();
@@ -776,7 +810,13 @@ where
 
             match this
                 .engine
-                .download(&current_item, &target_dir, &cfg, cancel.clone(), on_progress)
+                .download(
+                    &current_item,
+                    &target_dir,
+                    &cfg,
+                    cancel.clone(),
+                    on_progress,
+                )
                 .await
             {
                 Ok(artifact) => {
@@ -848,11 +888,7 @@ where
         });
     }
 
-    async fn finish_cancelled(
-        &self,
-        id: i64,
-        pause_requested: &std::sync::atomic::AtomicBool,
-    ) {
+    async fn finish_cancelled(&self, id: i64, pause_requested: &std::sync::atomic::AtomicBool) {
         self.active_tasks.lock().await.remove(&id);
         if pause_requested.load(std::sync::atomic::Ordering::SeqCst) {
             let _ = self

@@ -16,6 +16,7 @@ use crate::core::models::{
     AudioFormat, AudioQuality, DefaultUrlNormalizer, DownloadFormat, DownloadOptions,
     DownloadQuality, MediaKind, MediaUrlNormalizer, VideoFormat, VideoQuality,
 };
+use crate::ui::motion::{PANEL_ENTRANCE_MS, fade_slide_in, fade_slide_x};
 use crate::ui::state::AppStore;
 
 struct ModalFormState {
@@ -87,11 +88,7 @@ fn try_submit(
 }
 
 /// Opens the cURLFetch-inspired "New Download" modal tailored for both Audio and Video downloads.
-pub fn open_new_download_modal(
-    store_entity: Entity<AppStore>,
-    window: &mut Window,
-    cx: &mut App,
-) {
+pub fn open_new_download_modal(store_entity: Entity<AppStore>, window: &mut Window, cx: &mut App) {
     let cfg = store_entity.read(cx).config.clone();
 
     // Persist state entities outside the render closure so dialog rebuilds never reset inputs.
@@ -177,85 +174,125 @@ pub fn open_new_download_modal(
         let submit_input = url_input.clone();
 
         let format_pills = match media_kind {
-            MediaKind::Audio => div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .children(AudioFormat::ALL.iter().copied().map(|fmt| {
-                    let active = audio_format == fmt;
-                    let form_h = form_entity.clone();
-                    let btn = Button::new(SharedString::from(format!("modal-afmt-{}", fmt.as_str())))
-                        .small()
-                        .label(fmt.label())
-                        .on_click(move |_ev, _window, cx| {
-                            form_h.update(cx, |f, cx| {
-                                f.audio_format = fmt;
-                                cx.notify();
-                            });
-                        });
-                    if active { btn.primary() } else { btn.secondary().outline() }
-                }))
-                .into_any_element(),
-            MediaKind::Video => div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .children(VideoFormat::ALL.iter().copied().map(|fmt| {
-                    let active = video_format == fmt;
-                    let form_h = form_entity.clone();
-                    let btn = Button::new(SharedString::from(format!("modal-vfmt-{}", fmt.as_str())))
-                        .small()
-                        .label(fmt.label())
-                        .on_click(move |_ev, _window, cx| {
-                            form_h.update(cx, |f, cx| {
-                                f.video_format = fmt;
-                                cx.notify();
-                            });
-                        });
-                    if active { btn.primary() } else { btn.secondary().outline() }
-                }))
-                .into_any_element(),
+            MediaKind::Audio => fade_slide_x(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(AudioFormat::ALL.iter().copied().map(|fmt| {
+                        let active = audio_format == fmt;
+                        let form_h = form_entity.clone();
+                        let btn =
+                            Button::new(SharedString::from(format!("modal-afmt-{}", fmt.as_str())))
+                                .small()
+                                .label(fmt.label())
+                                .on_click(move |_ev, _window, cx| {
+                                    form_h.update(cx, |f, cx| {
+                                        f.audio_format = fmt;
+                                        cx.notify();
+                                    });
+                                });
+                        if active {
+                            btn.primary()
+                        } else {
+                            btn.secondary().outline()
+                        }
+                    })),
+                "modal-format-audio",
+                -10.0,
+                PANEL_ENTRANCE_MS,
+            )
+            .into_any_element(),
+            MediaKind::Video => fade_slide_x(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(VideoFormat::ALL.iter().copied().map(|fmt| {
+                        let active = video_format == fmt;
+                        let form_h = form_entity.clone();
+                        let btn =
+                            Button::new(SharedString::from(format!("modal-vfmt-{}", fmt.as_str())))
+                                .small()
+                                .label(fmt.label())
+                                .on_click(move |_ev, _window, cx| {
+                                    form_h.update(cx, |f, cx| {
+                                        f.video_format = fmt;
+                                        cx.notify();
+                                    });
+                                });
+                        if active {
+                            btn.primary()
+                        } else {
+                            btn.secondary().outline()
+                        }
+                    })),
+                "modal-format-video",
+                10.0,
+                PANEL_ENTRANCE_MS,
+            )
+            .into_any_element(),
         };
 
         let quality_pills = match media_kind {
-            MediaKind::Audio => div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .children(AudioQuality::ALL.iter().copied().map(|qual| {
-                    let active = audio_quality == qual;
-                    let form_h = form_entity.clone();
-                    let btn = Button::new(SharedString::from(format!("modal-aq-{}", qual.as_str())))
-                        .small()
-                        .label(qual.label())
-                        .on_click(move |_ev, _window, cx| {
-                            form_h.update(cx, |f, cx| {
-                                f.audio_quality = qual;
-                                cx.notify();
-                            });
-                        });
-                    if active { btn.primary() } else { btn.secondary().outline() }
-                }))
-                .into_any_element(),
-            MediaKind::Video => div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .children(VideoQuality::ALL.iter().copied().map(|qual| {
-                    let active = video_quality == qual;
-                    let form_h = form_entity.clone();
-                    let btn = Button::new(SharedString::from(format!("modal-vq-{}", qual.as_str())))
-                        .small()
-                        .label(qual.label())
-                        .on_click(move |_ev, _window, cx| {
-                            form_h.update(cx, |f, cx| {
-                                f.video_quality = qual;
-                                cx.notify();
-                            });
-                        });
-                    if active { btn.primary() } else { btn.secondary().outline() }
-                }))
-                .into_any_element(),
+            MediaKind::Audio => fade_slide_x(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(AudioQuality::ALL.iter().copied().map(|qual| {
+                        let active = audio_quality == qual;
+                        let form_h = form_entity.clone();
+                        let btn =
+                            Button::new(SharedString::from(format!("modal-aq-{}", qual.as_str())))
+                                .small()
+                                .label(qual.label())
+                                .on_click(move |_ev, _window, cx| {
+                                    form_h.update(cx, |f, cx| {
+                                        f.audio_quality = qual;
+                                        cx.notify();
+                                    });
+                                });
+                        if active {
+                            btn.primary()
+                        } else {
+                            btn.secondary().outline()
+                        }
+                    })),
+                "modal-quality-audio",
+                -10.0,
+                PANEL_ENTRANCE_MS,
+            )
+            .into_any_element(),
+            MediaKind::Video => fade_slide_x(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(VideoQuality::ALL.iter().copied().map(|qual| {
+                        let active = video_quality == qual;
+                        let form_h = form_entity.clone();
+                        let btn =
+                            Button::new(SharedString::from(format!("modal-vq-{}", qual.as_str())))
+                                .small()
+                                .label(qual.label())
+                                .on_click(move |_ev, _window, cx| {
+                                    form_h.update(cx, |f, cx| {
+                                        f.video_quality = qual;
+                                        cx.notify();
+                                    });
+                                });
+                        if active {
+                            btn.primary()
+                        } else {
+                            btn.secondary().outline()
+                        }
+                    })),
+                "modal-quality-video",
+                10.0,
+                PANEL_ENTRANCE_MS,
+            )
+            .into_any_element(),
         };
 
         dialog
@@ -301,7 +338,12 @@ pub fn open_new_download_modal(
                             )
                             .child(Input::new(&url_input).cleanable(true))
                             .when_some(validation_error, |d, err| {
-                                d.child(div().text_xs().text_color(danger).child(err))
+                                d.child(fade_slide_in(
+                                    div().text_xs().text_color(danger).child(err),
+                                    "modal-url-error",
+                                    -8.0,
+                                    PANEL_ENTRANCE_MS,
+                                ))
                             }),
                     )
                     // Audio vs Video Segmented Switcher
@@ -427,7 +469,7 @@ pub fn open_new_download_modal(
                                     }),
                             )
                             .when(show_advanced, |d| {
-                                d.child(
+                                d.child(fade_slide_in(
                                     div()
                                         .p_3()
                                         .rounded(px(10.0))
@@ -441,7 +483,8 @@ pub fn open_new_download_modal(
                                             Switch::new("modal-sw-metadata")
                                                 .checked(embed_metadata)
                                                 .label(
-                                                    rust_i18n::t!("modal.embed_metadata").to_string(),
+                                                    rust_i18n::t!("modal.embed_metadata")
+                                                        .to_string(),
                                                 )
                                                 .on_change(move |checked, _window, cx| {
                                                     let v = *checked;
@@ -498,7 +541,10 @@ pub fn open_new_download_modal(
                                                     });
                                                 }),
                                         ),
-                                )
+                                    "modal-advanced-drawer",
+                                    -12.0,
+                                    PANEL_ENTRANCE_MS,
+                                ))
                             }),
                     ),
             )

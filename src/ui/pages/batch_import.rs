@@ -13,6 +13,10 @@ use crate::core::models::{
     AudioFormat, AudioQuality, DownloadFormat, DownloadQuality, DurationFormat, MediaKind,
     VideoFormat, VideoQuality,
 };
+use crate::ui::motion::{
+    PANEL_ENTRANCE_MS, STAGGER_STEP_MS, fade_slide_in, fade_slide_in_delayed, fade_slide_x,
+    stagger_delay_ms,
+};
 use crate::ui::state::AppStore;
 
 const PLAYLIST_ROW_HEIGHT: f32 = 48.0;
@@ -28,6 +32,7 @@ pub fn render_batch_import(
     cx: &App,
 ) -> impl IntoElement {
     let store = store_entity.read(cx);
+    let route_seq = store.route_transition_seq;
     let preset = store.batch_preset.clone();
     let preview_loading = store.playlist_preview.loading;
     let preview_error = store.playlist_preview.error.clone();
@@ -53,73 +58,113 @@ pub fn render_batch_import(
     let bulk_area = bulk_textarea.clone();
 
     let format_pills = match preset.media_kind {
-        MediaKind::Audio => div()
-            .flex()
-            .flex_wrap()
-            .gap_1()
-            .children(AudioFormat::ALL.iter().copied().map(|fmt| {
-                let active = preset.format == DownloadFormat::Audio(fmt);
-                let store_h = store_entity.clone();
-                let btn = Button::new(SharedString::from(format!("batch-afmt-{}", fmt.as_str())))
-                    .small()
-                    .label(fmt.label())
-                    .on_click(move |_ev, _window, cx| {
-                        store_h.update(cx, |s, cx| s.set_batch_audio_format(fmt, cx));
-                    });
-                if active { btn.primary() } else { btn.secondary().outline() }
-            }))
-            .into_any_element(),
-        MediaKind::Video => div()
-            .flex()
-            .flex_wrap()
-            .gap_1()
-            .children(VideoFormat::ALL.iter().copied().map(|fmt| {
-                let active = preset.format == DownloadFormat::Video(fmt);
-                let store_h = store_entity.clone();
-                let btn = Button::new(SharedString::from(format!("batch-vfmt-{}", fmt.as_str())))
-                    .small()
-                    .label(fmt.label())
-                    .on_click(move |_ev, _window, cx| {
-                        store_h.update(cx, |s, cx| s.set_batch_video_format(fmt, cx));
-                    });
-                if active { btn.primary() } else { btn.secondary().outline() }
-            }))
-            .into_any_element(),
+        MediaKind::Audio => fade_slide_x(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(AudioFormat::ALL.iter().copied().map(|fmt| {
+                    let active = preset.format == DownloadFormat::Audio(fmt);
+                    let store_h = store_entity.clone();
+                    let btn =
+                        Button::new(SharedString::from(format!("batch-afmt-{}", fmt.as_str())))
+                            .small()
+                            .label(fmt.label())
+                            .on_click(move |_ev, _window, cx| {
+                                store_h.update(cx, |s, cx| s.set_batch_audio_format(fmt, cx));
+                            });
+                    if active {
+                        btn.primary()
+                    } else {
+                        btn.secondary().outline()
+                    }
+                })),
+            "batch-fmt-audio",
+            -10.0,
+            PANEL_ENTRANCE_MS,
+        )
+        .into_any_element(),
+        MediaKind::Video => fade_slide_x(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(VideoFormat::ALL.iter().copied().map(|fmt| {
+                    let active = preset.format == DownloadFormat::Video(fmt);
+                    let store_h = store_entity.clone();
+                    let btn =
+                        Button::new(SharedString::from(format!("batch-vfmt-{}", fmt.as_str())))
+                            .small()
+                            .label(fmt.label())
+                            .on_click(move |_ev, _window, cx| {
+                                store_h.update(cx, |s, cx| s.set_batch_video_format(fmt, cx));
+                            });
+                    if active {
+                        btn.primary()
+                    } else {
+                        btn.secondary().outline()
+                    }
+                })),
+            "batch-fmt-video",
+            10.0,
+            PANEL_ENTRANCE_MS,
+        )
+        .into_any_element(),
     };
 
     let quality_pills = match preset.media_kind {
-        MediaKind::Audio => div()
-            .flex()
-            .flex_wrap()
-            .gap_1()
-            .children(AudioQuality::ALL.iter().copied().map(|qual| {
-                let active = preset.quality == DownloadQuality::Audio(qual);
-                let store_h = store_entity.clone();
-                let btn = Button::new(SharedString::from(format!("batch-aq-{}", qual.as_str())))
-                    .small()
-                    .label(qual.label())
-                    .on_click(move |_ev, _window, cx| {
-                        store_h.update(cx, |s, cx| s.set_batch_audio_quality(qual, cx));
-                    });
-                if active { btn.primary() } else { btn.secondary().outline() }
-            }))
-            .into_any_element(),
-        MediaKind::Video => div()
-            .flex()
-            .flex_wrap()
-            .gap_1()
-            .children(VideoQuality::ALL.iter().copied().map(|qual| {
-                let active = preset.quality == DownloadQuality::Video(qual);
-                let store_h = store_entity.clone();
-                let btn = Button::new(SharedString::from(format!("batch-vq-{}", qual.as_str())))
-                    .small()
-                    .label(qual.label())
-                    .on_click(move |_ev, _window, cx| {
-                        store_h.update(cx, |s, cx| s.set_batch_video_quality(qual, cx));
-                    });
-                if active { btn.primary() } else { btn.secondary().outline() }
-            }))
-            .into_any_element(),
+        MediaKind::Audio => fade_slide_x(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(AudioQuality::ALL.iter().copied().map(|qual| {
+                    let active = preset.quality == DownloadQuality::Audio(qual);
+                    let store_h = store_entity.clone();
+                    let btn =
+                        Button::new(SharedString::from(format!("batch-aq-{}", qual.as_str())))
+                            .small()
+                            .label(qual.label())
+                            .on_click(move |_ev, _window, cx| {
+                                store_h.update(cx, |s, cx| s.set_batch_audio_quality(qual, cx));
+                            });
+                    if active {
+                        btn.primary()
+                    } else {
+                        btn.secondary().outline()
+                    }
+                })),
+            "batch-qual-audio",
+            -10.0,
+            PANEL_ENTRANCE_MS,
+        )
+        .into_any_element(),
+        MediaKind::Video => fade_slide_x(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(VideoQuality::ALL.iter().copied().map(|qual| {
+                    let active = preset.quality == DownloadQuality::Video(qual);
+                    let store_h = store_entity.clone();
+                    let btn =
+                        Button::new(SharedString::from(format!("batch-vq-{}", qual.as_str())))
+                            .small()
+                            .label(qual.label())
+                            .on_click(move |_ev, _window, cx| {
+                                store_h.update(cx, |s, cx| s.set_batch_video_quality(qual, cx));
+                            });
+                    if active {
+                        btn.primary()
+                    } else {
+                        btn.secondary().outline()
+                    }
+                })),
+            "batch-qual-video",
+            10.0,
+            PANEL_ENTRANCE_MS,
+        )
+        .into_any_element(),
     };
 
     let list_height = ((total_count as f32) * PLAYLIST_ROW_HEIGHT).min(360.0);
@@ -150,7 +195,7 @@ pub fn render_batch_import(
                 ),
         )
         // Preset Selector Card
-        .child(
+        .child(fade_slide_in_delayed(
             div()
                 .w_full()
                 .p_4()
@@ -215,9 +260,13 @@ pub fn render_batch_import(
                         .child(format_pills)
                         .child(quality_pills),
                 ),
-        )
+            SharedString::from(format!("batch-card-0-{route_seq}")),
+            16.0,
+            stagger_delay_ms(0, STAGGER_STEP_MS),
+            PANEL_ENTRANCE_MS,
+        ))
         // Card 1: Playlist & Channel Inspector
-        .child(
+        .child(fade_slide_in_delayed(
             div()
                 .w_full()
                 .p_5()
@@ -276,10 +325,15 @@ pub fn render_batch_import(
                         ),
                 )
                 .when_some(preview_error, |d, err| {
-                    d.child(div().text_xs().text_color(danger).child(err))
+                    d.child(fade_slide_in(
+                        div().text_xs().text_color(danger).child(err),
+                        "batch-preview-error",
+                        -8.0,
+                        PANEL_ENTRANCE_MS,
+                    ))
                 })
                 .when(total_count > 0, |d| {
-                    d.child(
+                    d.child(fade_slide_in(
                         div()
                             .flex()
                             .flex_col()
@@ -507,11 +561,18 @@ pub fn render_batch_import(
                                         .size_full(),
                                     ),
                             ),
-                    )
+                        SharedString::from(format!("batch-playlist-preview-{total_count}")),
+                        14.0,
+                        PANEL_ENTRANCE_MS,
+                    ))
                 }),
-        )
+            SharedString::from(format!("batch-card-1-{route_seq}")),
+            16.0,
+            stagger_delay_ms(1, STAGGER_STEP_MS),
+            PANEL_ENTRANCE_MS,
+        ))
         // Card 2: Bulk URL Textarea Import
-        .child(
+        .child(fade_slide_in_delayed(
             div()
                 .w_full()
                 .p_5()
@@ -564,5 +625,9 @@ pub fn render_batch_import(
                             }),
                     ),
                 ),
-        )
+            SharedString::from(format!("batch-card-2-{route_seq}")),
+            16.0,
+            stagger_delay_ms(2, STAGGER_STEP_MS),
+            PANEL_ENTRANCE_MS,
+        ))
 }

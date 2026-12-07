@@ -4,3 +4,4 @@ pub mod installer;
 pub mod models;
 pub mod service;
 pub mod storage;
+pub mod updater;

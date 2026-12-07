@@ -1,5 +1,9 @@
 use gpui_kit::{
-    component::{WindowExt, notification::Notification},
+    component::{
+        Sizable, WindowExt,
+        button::{Button, ButtonVariants},
+        notification::Notification,
+    },
     *,
 };
 use rust_i18n::set_locale;
@@ -14,6 +18,7 @@ use crate::core::models::{
 use crate::core::service::{
     EngineCommand, EngineEvent, NoticeLevel, OrchestratorHandle, SecretPassword,
 };
+use crate::core::updater::UpdateInfo;
 use crate::ui::theme::apply_theme;
 
 /// Active navigation view inside the cURLFetch-inspired sidebar shell.
@@ -48,6 +53,7 @@ pub struct PlaylistPreviewState {
 pub struct AppStore {
     pub orchestrator: OrchestratorHandle,
     pub route: AppRoute,
+    pub route_transition_seq: u64,
     pub sidebar_collapsed: bool,
     pub search_query: String,
     pub library_filter: LibraryFilter,
@@ -59,6 +65,7 @@ pub struct AppStore {
     pub history: Vec<HistoryEntry>,
     pub tools: Vec<ToolStatus>,
     pub installing_tools: HashSet<ExternalTool>,
+    pub restart_required_tools: HashSet<ExternalTool>,
     pub storage: StorageStats,
 
     pub active_download_count: usize,
@@ -67,12 +74,22 @@ pub struct AppStore {
     pub batch_preset: DownloadOptions,
     pub playlist_preview: PlaylistPreviewState,
 
+    /// Available app update discovered from GitHub Releases (release builds only on startup).
+    pub available_update: Option<UpdateInfo>,
+    pub pending_update_notification: Option<UpdateInfo>,
+    pub updating_app: bool,
+    pub should_quit_for_update: bool,
+
     /// Pending toast notifications to be flushed during window render.
     pub pending_notices: Vec<(NoticeLevel, String)>,
 }
 
 impl AppStore {
-    pub fn new(orchestrator: OrchestratorHandle, initial_config: AppConfig, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        orchestrator: OrchestratorHandle,
+        initial_config: AppConfig,
+        cx: &mut Context<Self>,
+    ) -> Self {
         set_locale(initial_config.locale.code());
         let batch_preset = initial_config.default_options_for(initial_config.default_media_kind);
 
@@ -101,10 +118,13 @@ impl AppStore {
         .detach();
 
         orchestrator.send(EngineCommand::Bootstrap);
+        #[cfg(not(debug_assertions))]
+        orchestrator.send(EngineCommand::CheckForUpdates);
 
         Self {
             orchestrator,
             route: AppRoute::Dashboard,
+            route_transition_seq: 0,
             sidebar_collapsed: false,
             search_query: String::new(),
             library_filter: LibraryFilter::All,
@@ -114,16 +134,26 @@ impl AppStore {
             history: Vec::new(),
             tools: Vec::new(),
             installing_tools: HashSet::new(),
+            restart_required_tools: HashSet::new(),
             storage: StorageStats::default(),
             active_download_count: 0,
             total_speed_bps: 0.0,
             batch_preset,
             playlist_preview: PlaylistPreviewState::default(),
+            available_update: None,
+            pending_update_notification: None,
+            updating_app: false,
+            should_quit_for_update: false,
             pending_notices: Vec::new(),
         }
     }
 
-    pub fn flush_notifications(&mut self, window: &mut Window, cx: &mut App) {
+    pub fn flush_notifications(
+        &mut self,
+        store_entity: &Entity<Self>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         for (level, msg) in self.pending_notices.drain(..) {
             let note = match level {
                 NoticeLevel::Info => Notification::info(msg),
@@ -133,6 +163,53 @@ impl AppStore {
             };
             window.push_notification(note, cx);
         }
+
+        if let Some(info) = self.pending_update_notification.take() {
+            let title =
+                rust_i18n::t!("update.available_title", version = &info.version).to_string();
+            let desc = rust_i18n::t!("update.available_desc").to_string();
+            let btn_label = rust_i18n::t!("update.action_btn").to_string();
+
+            let click_store = store_entity.clone();
+            let btn_store = store_entity.clone();
+            let note = Notification::info(desc)
+                .title(title)
+                .autohide(false)
+                .on_click(move |_ev, window, cx| {
+                    click_store.update(cx, |s, cx| s.install_available_update(window, cx));
+                })
+                .action(move |_this, _window, cx| {
+                    let store = btn_store.clone();
+                    Button::new("update-now-notification-btn")
+                        .primary()
+                        .small()
+                        .label(btn_label.clone())
+                        .on_click(cx.listener(move |notification, _ev, window, cx| {
+                            notification.dismiss(window, cx);
+                            store.update(cx, |s, cx| s.install_available_update(window, cx));
+                        }))
+                });
+            window.push_notification(note, cx);
+        }
+    }
+
+    pub fn install_available_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.updating_app {
+            return;
+        }
+        let Some(info) = self.available_update.clone() else {
+            return;
+        };
+        self.updating_app = true;
+        window.push_notification(
+            Notification::info(
+                rust_i18n::t!("update.downloading", version = &info.version).to_string(),
+            ),
+            cx,
+        );
+        self.orchestrator
+            .send(EngineCommand::InstallAppUpdate(info));
+        cx.notify();
     }
 
     fn apply_engine_event(&mut self, event: EngineEvent, _cx: &mut Context<Self>) {
@@ -150,11 +227,25 @@ impl AppStore {
             }
             EngineEvent::QueueUpdated(new_items) => {
                 // Preserve live in-memory progress fields for items still active in the queue
-                let prev_progress: std::collections::HashMap<i64, (f32, u64, Option<u64>, Option<f64>, Option<u64>)> =
-                    self.queue
-                        .iter()
-                        .map(|q| (q.id, (q.percent, q.downloaded_bytes, q.total_bytes, q.speed_bps, q.eta_secs)))
-                        .collect();
+                let prev_progress: std::collections::HashMap<
+                    i64,
+                    (f32, u64, Option<u64>, Option<f64>, Option<u64>),
+                > = self
+                    .queue
+                    .iter()
+                    .map(|q| {
+                        (
+                            q.id,
+                            (
+                                q.percent,
+                                q.downloaded_bytes,
+                                q.total_bytes,
+                                q.speed_bps,
+                                q.eta_secs,
+                            ),
+                        )
+                    })
+                    .collect();
 
                 self.queue = new_items
                     .into_iter()
@@ -162,7 +253,9 @@ impl AppStore {
                         if let Some((pct, dl, total, spd, eta)) = prev_progress.get(&item.id)
                             && matches!(
                                 item.status,
-                                QueueStatus::Downloading | QueueStatus::Processing | QueueStatus::Paused
+                                QueueStatus::Downloading
+                                    | QueueStatus::Processing
+                                    | QueueStatus::Paused
                             )
                         {
                             item.percent = *pct;
@@ -228,12 +321,18 @@ impl AppStore {
                 self.pending_notices.push((NoticeLevel::Error, error));
             }
             EngineEvent::ToolsChecked(statuses) => {
+                for st in &statuses {
+                    if st.installed {
+                        self.restart_required_tools.remove(&st.tool);
+                    }
+                }
                 self.tools = statuses;
             }
             EngineEvent::ToolInstallResult { tool, status } => {
                 self.installing_tools.remove(&tool);
                 match status {
                     Ok(st) if st.installed => {
+                        self.restart_required_tools.remove(&tool);
                         self.pending_notices.push((
                             NoticeLevel::Success,
                             rust_i18n::t!("toast.tool_installed", tool = tool.display_name())
@@ -241,9 +340,14 @@ impl AppStore {
                         ));
                     }
                     Ok(_) => {
+                        self.restart_required_tools.insert(tool);
                         self.pending_notices.push((
                             NoticeLevel::Warning,
-                            format!("{} still not detected in PATH.", tool.display_name()),
+                            rust_i18n::t!(
+                                "toast.tool_restart_required",
+                                tool = tool.display_name()
+                            )
+                            .to_string(),
                         ));
                     }
                     Err(err) => {
@@ -262,6 +366,27 @@ impl AppStore {
             EngineEvent::StorageUpdated(stats) => {
                 self.storage = stats;
             }
+            EngineEvent::AppUpdateAvailable(info) => {
+                self.available_update = Some(info.clone());
+                self.pending_update_notification = Some(info);
+            }
+            EngineEvent::AppUpdateReadyToRestart => {
+                self.should_quit_for_update = true;
+            }
+            EngineEvent::AppUpdateOpenedPage(version) => {
+                self.updating_app = false;
+                self.pending_notices.push((
+                    NoticeLevel::Info,
+                    rust_i18n::t!("update.opened_page", version = version).to_string(),
+                ));
+            }
+            EngineEvent::AppUpdateFailed(err) => {
+                self.updating_app = false;
+                self.pending_notices.push((
+                    NoticeLevel::Error,
+                    rust_i18n::t!("update.failed", error = err).to_string(),
+                ));
+            }
             EngineEvent::Notice { level, message } => {
                 self.pending_notices.push((level, message));
             }
@@ -271,8 +396,12 @@ impl AppStore {
     // --- UI actions ---
 
     pub fn set_route(&mut self, route: AppRoute, cx: &mut Context<Self>) {
+        if self.route == route {
+            return;
+        }
         let leaving_settings = self.route == AppRoute::Settings && route != AppRoute::Settings;
         self.route = route;
+        self.route_transition_seq = self.route_transition_seq.wrapping_add(1);
         if route == AppRoute::Settings {
             self.draft_config = self.config.clone();
         } else {
@@ -280,6 +409,9 @@ impl AppStore {
                 set_locale(self.config.locale.code());
                 if self.draft_config.theme != self.config.theme {
                     apply_theme(self.config.theme, None, cx);
+                }
+                if self.draft_config.animations_enabled != self.config.animations_enabled {
+                    cx.set_reduce_motion(!self.config.animations_enabled);
                 }
             }
             if route == AppRoute::Library {
@@ -303,6 +435,12 @@ impl AppStore {
     ) {
         self.draft_config.theme = theme;
         apply_theme(theme, Some(window), cx);
+        cx.notify();
+    }
+
+    pub fn preview_animations(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.draft_config.animations_enabled = enabled;
+        cx.set_reduce_motion(!enabled);
         cx.notify();
     }
 
@@ -385,7 +523,10 @@ impl AppStore {
             options: self.batch_preset.clone(),
             start_immediately: self.config.auto_start_downloads,
         });
-        self.route = AppRoute::Dashboard;
+        if self.route != AppRoute::Dashboard {
+            self.route = AppRoute::Dashboard;
+            self.route_transition_seq = self.route_transition_seq.wrapping_add(1);
+        }
         cx.notify();
     }
 
@@ -398,7 +539,10 @@ impl AppStore {
             options: self.batch_preset.clone(),
             start_immediately: self.config.auto_start_downloads,
         });
-        self.route = AppRoute::Dashboard;
+        if self.route != AppRoute::Dashboard {
+            self.route = AppRoute::Dashboard;
+            self.route_transition_seq = self.route_transition_seq.wrapping_add(1);
+        }
         cx.notify();
     }
 
@@ -456,6 +600,7 @@ impl AppStore {
         self.config = self.draft_config.clone();
         set_locale(self.config.locale.code());
         apply_theme(self.config.theme, Some(window), cx);
+        cx.set_reduce_motion(!self.config.animations_enabled);
         self.batch_preset = self
             .config
             .default_options_for(self.config.default_media_kind);
@@ -472,6 +617,7 @@ impl AppStore {
         self.draft_config = self.config.clone();
         set_locale(self.config.locale.code());
         apply_theme(self.config.theme, Some(window), cx);
+        cx.set_reduce_motion(!self.config.animations_enabled);
         window.push_notification(
             Notification::info(rust_i18n::t!("settings.reverted_toast").to_string()),
             cx,

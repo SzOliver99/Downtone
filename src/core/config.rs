@@ -47,6 +47,7 @@ pub enum ThemePreference {
 pub struct AppConfig {
     pub locale: Locale,
     pub theme: ThemePreference,
+    pub animations_enabled: bool,
     pub output_dir: PathBuf,
     pub separate_media_folders: bool,
     pub max_concurrent_downloads: usize,
@@ -75,6 +76,7 @@ impl Default for AppConfig {
         Self {
             locale: Locale::En,
             theme: ThemePreference::System,
+            animations_enabled: true,
             output_dir,
             separate_media_folders: true,
             max_concurrent_downloads: 3,
@@ -251,9 +253,21 @@ mod tests {
 
     #[test]
     fn toml_roundtrip_works() {
-        let cfg = AppConfig::default();
+        let mut cfg = AppConfig::default();
+        assert!(cfg.animations_enabled);
+        cfg.animations_enabled = false;
         let encoded = toml::to_string_pretty(&cfg).expect("serialize");
         let decoded: AppConfig = toml::from_str(&encoded).expect("deserialize");
         assert_eq!(cfg, decoded);
+    }
+
+    #[test]
+    fn legacy_toml_defaults_animations_enabled_to_true() {
+        let legacy = r#"
+            locale = "en"
+            theme = "dark"
+        "#;
+        let decoded: AppConfig = toml::from_str(legacy).expect("deserialize legacy config");
+        assert!(decoded.animations_enabled);
     }
 }

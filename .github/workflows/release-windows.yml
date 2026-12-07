@@ -6,6 +6,19 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
+      release_type:
+        description: "Release type when run manually"
+        type: choice
+        default: "prerelease"
+        options:
+          - "release"
+          - "prerelease"
+          - "artifact-only"
+      tag_name:
+        description: "Optional tag (defaults to v<Cargo.toml version>)"
+        type: string
+        required: false
+        default: ""
       bundle_tools:
         description: "Bundle yt-dlp.exe & ffmpeg.exe inside the installer"
         type: boolean
@@ -21,6 +34,40 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Resolve release metadata
+        id: release_meta
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content Cargo.toml -Raw
+          if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $cargoVersion = $Matches[1]
+          } else {
+            throw "Could not parse package version from Cargo.toml"
+          }
+
+          $eventName = "${{ github.event_name }}"
+          if ($eventName -eq "push") {
+            $tag = "${{ github.ref_name }}"
+            $publish = "true"
+            $prerelease = if ($tag -match '-') { "true" } else { "false" }
+          } else {
+            $releaseType = "${{ inputs.release_type }}"
+            $customTag = "${{ inputs.tag_name }}".Trim()
+            if ($customTag) {
+              $tag = if ($customTag.StartsWith("v")) { $customTag } else { "v$customTag" }
+            } else {
+              $tag = "v$cargoVersion"
+            }
+            $publish = if ($releaseType -eq "artifact-only") { "false" } else { "true" }
+            $prerelease = if ($releaseType -eq "prerelease" -or $tag -match '-') { "true" } else { "false" }
+          }
+
+          Write-Host "Version: $cargoVersion | Tag: $tag | Publish: $publish | Prerelease: $prerelease"
+          "version=$cargoVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "publish=$publish" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "prerelease=$prerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -62,11 +109,14 @@ jobs:
       - name: Generate SHA256 checksums
         shell: pwsh
         run: |
-          Get-ChildItem dist\* -File | ForEach-Object {
+          $sumFile = Join-Path (Resolve-Path dist).Path "SHA256SUMS.txt"
+          if (Test-Path $sumFile) { Remove-Item -Force $sumFile }
+          $lines = Get-ChildItem dist\* -File | Sort-Object Name | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
             "$hash  $($_.Name)"
-          } | Set-Content -Encoding UTF8 dist\SHA256SUMS.txt
-          Get-Content dist\SHA256SUMS.txt
+          }
+          [System.IO.File]::WriteAllLines($sumFile, $lines, (New-Object System.Text.UTF8Encoding($false)))
+          Get-Content $sumFile
 
       - name: Upload installer artifacts
         uses: actions/upload-artifact@v4
@@ -76,8 +126,13 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: ${{ steps.release_meta.outputs.publish == 'true' }}
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.release_meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: Downtone ${{ steps.release_meta.outputs.tag }}
+          prerelease: ${{ steps.release_meta.outputs.prerelease == 'true' }}
+          make_latest: ${{ steps.release_meta.outputs.prerelease == 'true' && 'false' || 'true' }}
           generate_release_notes: true
           files: dist/*

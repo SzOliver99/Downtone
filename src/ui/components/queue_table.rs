@@ -10,6 +10,7 @@ use gpui_kit::{
 
 use crate::core::models::{ByteFormat, DurationFormat, MediaKind, QueueStatus};
 use crate::core::service::EngineCommand;
+use crate::ui::motion::{PANEL_ENTRANCE_MS, SPRING_PROGRESS, fade_slide_in, pulse_opacity};
 use crate::ui::state::AppStore;
 
 const QUEUE_ROW_HEIGHT: f32 = 64.0;
@@ -32,46 +33,51 @@ pub fn render_queue_table(
     let muted_fg = theme.colors.muted_foreground;
 
     if filtered_indices.is_empty() {
-        return div()
-            .w_full()
-            .py(px(64.0))
-            .px_6()
-            .rounded(px(12.0))
-            .bg(table_bg)
-            .border_1()
-            .border_color(border)
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_3()
-            .child(
-                div()
-                    .size(px(48.0))
-                    .rounded(px(12.0))
-                    .bg(muted)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(muted_fg)
-                    .child(Icon::new(IconName::ArrowDown).size(px(22.0))),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(fg)
-                    .child(rust_i18n::t!("dashboard.empty_title").to_string()),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(muted_fg)
-                    .max_w(px(420.0))
-                    .text_center()
-                    .child(rust_i18n::t!("dashboard.empty_desc").to_string()),
-            )
-            .into_any_element();
+        return fade_slide_in(
+            div()
+                .w_full()
+                .py(px(64.0))
+                .px_6()
+                .rounded(px(12.0))
+                .bg(table_bg)
+                .border_1()
+                .border_color(border)
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .child(
+                    div()
+                        .size(px(48.0))
+                        .rounded(px(12.0))
+                        .bg(muted)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(muted_fg)
+                        .child(Icon::new(IconName::ArrowDown).size(px(22.0))),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(fg)
+                        .child(rust_i18n::t!("dashboard.empty_title").to_string()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .max_w(px(420.0))
+                        .text_center()
+                        .child(rust_i18n::t!("dashboard.empty_desc").to_string()),
+                ),
+            "queue-empty-state",
+            14.0,
+            PANEL_ENTRANCE_MS,
+        )
+        .into_any_element();
     }
 
     let row_count = filtered_indices.len();
@@ -158,7 +164,9 @@ pub fn render_queue_table(
                         let subtitle = match (&item.uploader, item.duration_secs) {
                             (Some(up), Some(dur)) => format!("{up} · {}", dur.format_duration()),
                             (Some(up), None) => up.clone(),
-                            (None, Some(dur)) => format!("{} · {}", item.url, dur.format_duration()),
+                            (None, Some(dur)) => {
+                                format!("{} · {}", item.url, dur.format_duration())
+                            }
                             (None, None) => item.url.clone(),
                         };
                         let is_video = item.options.media_kind == MediaKind::Video;
@@ -167,6 +175,11 @@ pub fn render_queue_table(
                         let status = item.status;
                         let percent = item.percent;
                         let error_msg = item.error.clone();
+                        let target_progress = if status == QueueStatus::Processing {
+                            100.0
+                        } else {
+                            percent
+                        };
 
                         let status_color = match status {
                             QueueStatus::Downloading | QueueStatus::Fetching => info,
@@ -215,6 +228,39 @@ pub fn render_queue_table(
                             status_text.clone()
                         };
 
+                        let media_badge_inner = div()
+                            .size(px(36.0))
+                            .rounded(px(8.0))
+                            .flex_shrink_0()
+                            .bg(muted)
+                            .border_1()
+                            .border_color(if status.is_active() {
+                                status_color.opacity(0.6)
+                            } else {
+                                border
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(if is_video { info } else { progress_bar })
+                            .child(if is_video {
+                                Icon::new(IconName::Play).size(px(16.0))
+                            } else {
+                                Icon::new(AssetIcon::AudioLines).size(px(16.0))
+                            });
+
+                        let media_badge: AnyElement = if status.is_active() {
+                            pulse_opacity(
+                                media_badge_inner,
+                                SharedString::from(format!("queue-active-badge-{item_id}")),
+                                0.65,
+                                1.0,
+                            )
+                            .into_any_element()
+                        } else {
+                            media_badge_inner.into_any_element()
+                        };
+
                         let start_store = list_store.clone();
                         let pause_store = list_store.clone();
                         let remove_store = list_store.clone();
@@ -242,28 +288,7 @@ pub fn render_queue_table(
                                         .items_center()
                                         .gap_3()
                                         .overflow_hidden()
-                                        .child(
-                                            div()
-                                                .size(px(36.0))
-                                                .rounded(px(8.0))
-                                                .flex_shrink_0()
-                                                .bg(muted)
-                                                .border_1()
-                                                .border_color(border)
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_color(if is_video {
-                                                    info
-                                                } else {
-                                                    progress_bar
-                                                })
-                                                .child(if is_video {
-                                                    Icon::new(IconName::Play).size(px(16.0))
-                                                } else {
-                                                    Icon::new(AssetIcon::AudioLines).size(px(16.0))
-                                                }),
-                                        )
+                                        .child(media_badge)
                                         .child(
                                             div()
                                                 .flex()
@@ -320,7 +345,7 @@ pub fn render_queue_table(
                                                 .child(quality_label),
                                         ),
                                 )
-                                // Column 3: Progress Bar + Speed / ETA / Status
+                                // Column 3: Spring-smoothed Progress Bar + Speed / ETA / Status
                                 .child(
                                     div()
                                         .w(px(250.0))
@@ -332,16 +357,20 @@ pub fn render_queue_table(
                                             Progress::new(SharedString::from(format!(
                                                 "prog-{item_id}"
                                             )))
-                                            .value(if status == QueueStatus::Processing {
-                                                100.0
-                                            } else {
-                                                percent
-                                            })
                                             .loading(matches!(
                                                 status,
                                                 QueueStatus::Fetching | QueueStatus::Processing
                                             ))
-                                            .color(status_color),
+                                            .color(status_color)
+                                            .with_spring(
+                                                SharedString::from(format!(
+                                                    "prog-spring-{item_id}"
+                                                )),
+                                                SpringAnimation::new(SPRING_PROGRESS)
+                                                    .to(target_progress)
+                                                    .with_epsilon(0.15),
+                                                |bar, pct| bar.value(pct.clamp(0.0, 100.0)),
+                                            ),
                                         )
                                         .child(
                                             div()

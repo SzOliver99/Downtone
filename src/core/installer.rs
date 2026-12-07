@@ -23,6 +23,17 @@ pub(crate) fn configure_background_command(cmd: &mut Command) {
     }
 }
 
+/// Returns true for `winget install` exit codes indicating the package was installed or is already installed.
+#[cfg(any(target_os = "windows", test))]
+fn is_winget_installed_exit_code(code: Option<i32>) -> bool {
+    const UPDATE_NOT_APPLICABLE: i32 = 0x8A15_002B_u32 as i32;
+    const PACKAGE_ALREADY_INSTALLED: i32 = 0x8A15_0061_u32 as i32;
+    matches!(
+        code,
+        Some(0 | UPDATE_NOT_APPLICABLE | PACKAGE_ALREADY_INSTALLED)
+    )
+}
+
 /// External binary dependencies required for downloading, extracting, and muxing media.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExternalTool {
@@ -234,8 +245,12 @@ impl SystemProvisioner {
         #[cfg(target_os = "windows")]
         {
             match tool {
-                ExternalTool::YtDlp => "Click Install or run: winget install yt-dlp.yt-dlp".to_string(),
-                ExternalTool::Ffmpeg => "Click Install or run: winget install Gyan.FFmpeg".to_string(),
+                ExternalTool::YtDlp => {
+                    "Click Install or run: winget install yt-dlp.yt-dlp (restart Downtone if installed via winget)".to_string()
+                }
+                ExternalTool::Ffmpeg => {
+                    "Click Install or run: winget install Gyan.FFmpeg (restart Downtone after installing to use ffmpeg)".to_string()
+                }
             }
         }
     }
@@ -263,23 +278,13 @@ impl SystemProvisioner {
         {
             let status = if which::which("curl").is_ok() {
                 Command::new("curl")
-                    .args([
-                        "-fsSL",
-                        download_url,
-                        "-o",
-                        &target_path.to_string_lossy(),
-                    ])
+                    .args(["-fsSL", download_url, "-o", &target_path.to_string_lossy()])
                     .status()
                     .await
                     .context("failed to spawn curl to download yt-dlp")?
             } else if which::which("wget").is_ok() {
                 Command::new("wget")
-                    .args([
-                        "-q",
-                        "-O",
-                        &target_path.to_string_lossy(),
-                        download_url,
-                    ])
+                    .args(["-q", "-O", &target_path.to_string_lossy(), download_url])
                     .status()
                     .await
                     .context("failed to spawn wget to download yt-dlp")?
@@ -363,12 +368,12 @@ impl SystemProvisioner {
                     .status()
                     .await
                     .context("failed to run winget for ffmpeg")?;
-                if status.success() {
+                if status.success() || is_winget_installed_exit_code(status.code()) {
                     return Ok(());
                 }
             }
             return Err(anyhow!(
-                "Automatic ffmpeg install requires winget. Run: winget install Gyan.FFmpeg"
+                "Automatic ffmpeg install requires winget. Run: winget install Gyan.FFmpeg (then restart Downtone)"
             ));
         }
 
@@ -565,7 +570,11 @@ mod tests {
 
     #[test]
     fn builds_non_interactive_linux_install_commands() {
-        assert!(LinuxPackageManager::Apt.display_command().contains("apt-get install -y ffmpeg"));
+        assert!(
+            LinuxPackageManager::Apt
+                .display_command()
+                .contains("apt-get install -y ffmpeg")
+        );
         assert!(
             LinuxPackageManager::Apt
                 .shell_install_script()
@@ -579,5 +588,22 @@ mod tests {
             LinuxPackageManager::Dnf.shell_install_script(),
             "dnf install -y ffmpeg"
         );
+    }
+
+    #[test]
+    fn recognizes_winget_installed_exit_codes() {
+        assert!(is_winget_installed_exit_code(Some(0)));
+        assert!(is_winget_installed_exit_code(Some(0x8A15_002B_u32 as i32)));
+        assert!(is_winget_installed_exit_code(Some(0x8A15_0061_u32 as i32)));
+        assert!(!is_winget_installed_exit_code(Some(1)));
+        assert!(!is_winget_installed_exit_code(None));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_ffmpeg_hint_mentions_restart() {
+        let hint = SystemProvisioner::install_hint(ExternalTool::Ffmpeg);
+        assert!(hint.contains("winget install Gyan.FFmpeg"));
+        assert!(hint.to_ascii_lowercase().contains("restart"));
     }
 }
