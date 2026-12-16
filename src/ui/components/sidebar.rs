@@ -11,6 +11,7 @@ use gpui_kit::{
 };
 
 use crate::core::models::ByteFormat;
+use crate::core::updater::CURRENT_VERSION;
 use crate::ui::motion::{PANEL_ENTRANCE_MS, SPRING_SIDEBAR, ease_out_cubic};
 use crate::ui::state::{AppRoute, AppStore};
 
@@ -41,6 +42,7 @@ pub fn render_sidebar(store_entity: &Entity<AppStore>, cx: &App) -> impl IntoEle
 
     let app_name = rust_i18n::t!("app.name").to_string();
     let app_tagline = rust_i18n::t!("app.tagline").to_string();
+    let app_version = format!("v{CURRENT_VERSION}");
     let open_folder_label = rust_i18n::t!("sidebar.open_folder").to_string();
     let storage_title = rust_i18n::t!("sidebar.storage_title").to_string();
     let storage_bytes = storage.total_bytes.format_bytes();
@@ -226,11 +228,31 @@ pub fn render_sidebar(store_entity: &Entity<AppStore>, cx: &App) -> impl IntoEle
                                         .overflow_hidden()
                                         .child(
                                             div()
-                                                .text_sm()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(sidebar_fg)
-                                                .truncate()
-                                                .child(app_name),
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(sidebar_fg)
+                                                        .truncate()
+                                                        .child(app_name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px(px(6.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(999.0))
+                                                        .bg(sidebar_accent)
+                                                        .border_1()
+                                                        .border_color(sidebar_border)
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(muted_fg)
+                                                        .flex_shrink_0()
+                                                        .child(app_version),
+                                                ),
                                         )
                                         .child(
                                             div()

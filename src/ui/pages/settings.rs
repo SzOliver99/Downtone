@@ -13,10 +13,11 @@ use gpui_kit::{
     *,
 };
 
-use crate::core::config::{AppConfig, Locale, ThemePreference};
+use crate::core::config::{AppConfig, BrowserCookiesSource, Locale, ThemePreference};
 use crate::core::installer::{ExternalTool, SystemProvisioner, ToolStatus};
 use crate::core::models::{AudioFormat, AudioQuality, MediaKind, VideoFormat, VideoQuality};
 use crate::core::service::EngineCommand;
+use crate::core::updater::CURRENT_VERSION;
 use crate::ui::components::sudo_password_modal::open_sudo_password_modal;
 use crate::ui::motion::{
     PANEL_ENTRANCE_MS, SPRING_SIDEBAR, STAGGER_STEP_MS, fade_slide_in, fade_slide_in_delayed,
@@ -30,12 +31,14 @@ const STICKY_FOOTER_HEIGHT: f32 = 58.0;
 /// - Card 1: General & Localization (Language, Theme, Auto-start, UI Animations)
 /// - Card 2: Directory & Engine (Output Folder + Browse, Subfolder organization,
 ///   Concurrency Slider, Default Audio & Video Format/Quality, Embed Toggles, Proxy)
-/// - Card 3: Downloader Engine Tools (`yt-dlp` & `ffmpeg` detection & install/update)
+/// - Card 3: Music Sources & Site Access (Zero-config link resolvers & Browser Cookies)
+/// - Card 4: Downloader Engine Tools (`yt-dlp` & `ffmpeg` detection & install/update)
 /// - Spring-animated sticky bottom Apply / Revert footer that slides up only on unsaved changes
 pub fn render_settings(
     store_entity: &Entity<AppStore>,
     output_dir_input: &Entity<InputState>,
     proxy_input: &Entity<InputState>,
+    cookies_file_input: &Entity<InputState>,
     concurrency_slider: &Entity<SliderState>,
     cx: &App,
 ) -> impl IntoElement {
@@ -49,7 +52,9 @@ pub fn render_settings(
 
     let theme = cx.theme();
     let fg = theme.colors.foreground;
+    let muted = theme.colors.muted;
     let muted_fg = theme.colors.muted_foreground;
+    let border = theme.colors.border;
 
     let general_card = render_general_card(store_entity, &draft, route_seq, cx);
     let engine_card = render_engine_card(
@@ -61,6 +66,8 @@ pub fn render_settings(
         route_seq,
         cx,
     );
+    let music_sources_card =
+        render_music_sources_card(store_entity, &draft, cookies_file_input, route_seq, cx);
     let tools_card = render_tools_card(
         store_entity,
         tools,
@@ -73,6 +80,7 @@ pub fn render_settings(
         store_entity,
         output_dir_input,
         proxy_input,
+        cookies_file_input,
         concurrency_slider,
         is_dirty,
         cx,
@@ -104,24 +112,51 @@ pub fn render_settings(
                         .child(
                             div()
                                 .flex()
-                                .flex_col()
-                                .gap(px(2.0))
+                                .items_center()
+                                .justify_between()
+                                .gap_4()
                                 .child(
                                     div()
-                                        .text_lg()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(fg)
-                                        .child(rust_i18n::t!("settings.title").to_string()),
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_lg()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(fg)
+                                                .child(rust_i18n::t!("settings.title").to_string()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted_fg)
+                                                .child(
+                                                    rust_i18n::t!("settings.subtitle").to_string(),
+                                                ),
+                                        ),
                                 )
                                 .child(
                                     div()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded(px(999.0))
+                                        .bg(muted)
+                                        .border_1()
+                                        .border_color(border)
                                         .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(muted_fg)
-                                        .child(rust_i18n::t!("settings.subtitle").to_string()),
+                                        .flex_shrink_0()
+                                        .child(format!(
+                                            "{} v{CURRENT_VERSION}",
+                                            rust_i18n::t!("app.name")
+                                        )),
                                 ),
                         )
                         .child(general_card)
                         .child(engine_card)
+                        .child(music_sources_card)
                         .child(tools_card),
                 ),
         )
@@ -841,6 +876,240 @@ fn render_engine_embed_and_proxy_section(
 }
 
 #[inline(never)]
+fn render_music_sources_card(
+    store_entity: &Entity<AppStore>,
+    draft: &AppConfig,
+    cookies_file_input: &Entity<InputState>,
+    route_seq: u64,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let fg = theme.colors.foreground;
+    let muted_fg = theme.colors.muted_foreground;
+    let border = theme.colors.border;
+    let card_bg = theme.colors.table;
+    let info = theme.colors.info;
+    let warning = theme.colors.warning;
+
+    let show_windows_dpapi_note = cfg!(target_os = "windows")
+        && matches!(
+            draft.cookies_from_browser,
+            BrowserCookiesSource::Chrome
+                | BrowserCookiesSource::Edge
+                | BrowserCookiesSource::Brave
+                | BrowserCookiesSource::Opera
+                | BrowserCookiesSource::Vivaldi
+        );
+
+    let browse_cookies_store = store_entity.clone();
+    let browse_cookies_input = cookies_file_input.clone();
+
+    fade_slide_in_delayed(
+        div()
+            .w_full()
+            .p_5()
+            .rounded(px(12.0))
+            .bg(card_bg)
+            .border_1()
+            .border_color(border)
+            .flex()
+            .flex_col()
+            .gap_4()
+            // Card Header
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .pb_3()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(fg)
+                            .child(rust_i18n::t!("settings.sources_title").to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child(rust_i18n::t!("settings.sources_desc").to_string()),
+                    ),
+            )
+            // Zero-config info banner
+            .child(
+                div()
+                    .p_3()
+                    .rounded(px(10.0))
+                    .bg(info.opacity(0.10))
+                    .border_1()
+                    .border_color(info.opacity(0.35))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Icon::new(AssetIcon::AudioLines).size(px(14.0)).text_color(info))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(fg)
+                            .child(rust_i18n::t!("settings.sources_zero_config_note").to_string()),
+                    ),
+            )
+            // Browser Cookies for yt-dlp (--cookies-from-browser)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(fg)
+                                    .child(rust_i18n::t!("settings.cookies_label").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted_fg)
+                                    .child(rust_i18n::t!("settings.cookies_desc").to_string()),
+                            ),
+                    )
+                    .child(
+                        div().flex().flex_wrap().gap_2().children(
+                            BrowserCookiesSource::ALL.iter().copied().map(|src| {
+                                let active = draft.cookies_from_browser == src;
+                                let store_h = store_entity.clone();
+                                let label = if src == BrowserCookiesSource::None {
+                                    rust_i18n::t!("settings.cookies_off").to_string()
+                                } else {
+                                    src.label().to_string()
+                                };
+                                let btn = Button::new(SharedString::from(format!(
+                                    "set-cookies-{}",
+                                    src.as_str()
+                                )))
+                                .small()
+                                .label(label)
+                                .on_click(move |_ev, _window, cx| {
+                                    store_h.update(cx, |s, cx| {
+                                        s.draft_config.cookies_from_browser = src;
+                                        cx.notify();
+                                    });
+                                });
+                                if active {
+                                    btn.primary()
+                                } else {
+                                    btn.secondary().outline()
+                                }
+                            }),
+                        ),
+                    )
+                    .when(show_windows_dpapi_note, |d| {
+                        d.child(fade_slide_in(
+                            div()
+                                .p_3()
+                                .rounded(px(10.0))
+                                .bg(warning.opacity(0.10))
+                                .border_1()
+                                .border_color(warning.opacity(0.35))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Icon::new(IconName::TriangleAlert)
+                                        .size(px(14.0))
+                                        .text_color(warning),
+                                )
+                                .child(
+                                    div().text_xs().text_color(fg).child(
+                                        rust_i18n::t!("settings.cookies_windows_dpapi_note")
+                                            .to_string(),
+                                    ),
+                                ),
+                            "settings-cookies-dpapi-note",
+                            -8.0,
+                            PANEL_ENTRANCE_MS,
+                        ))
+                    }),
+            )
+            // Optional cookies.txt File Picker (--cookies)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(fg)
+                                    .child(
+                                        rust_i18n::t!("settings.cookies_file_label").to_string(),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted_fg)
+                                    .child(rust_i18n::t!("settings.cookies_file_desc").to_string()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(cookies_file_input).cleanable(true)),
+                            )
+                            .child(
+                                Button::new("set-browse-cookies-file")
+                                    .secondary()
+                                    .outline()
+                                    .icon(Icon::new(IconName::FolderOpen))
+                                    .label(rust_i18n::t!("settings.browse_btn").to_string())
+                                    .on_click(move |_ev, window, cx| {
+                                        if let Some(file) = rfd::FileDialog::new()
+                                            .add_filter("Cookies", &["txt"])
+                                            .pick_file()
+                                        {
+                                            let path_str = file.to_string_lossy().to_string();
+                                            browse_cookies_input.update(cx, |i, cx| {
+                                                i.set_value(path_str, window, cx);
+                                            });
+                                            browse_cookies_store.update(cx, |s, cx| {
+                                                s.draft_config.cookies_file_path = Some(file);
+                                                cx.notify();
+                                            });
+                                        }
+                                    }),
+                            ),
+                    ),
+            ),
+        SharedString::from(format!("settings-card-2-{route_seq}")),
+        16.0,
+        stagger_delay_ms(2, STAGGER_STEP_MS),
+        PANEL_ENTRANCE_MS,
+    )
+    .into_any_element()
+}
+
+#[inline(never)]
 fn render_tools_card(
     store_entity: &Entity<AppStore>,
     tools: Vec<ToolStatus>,
@@ -952,9 +1221,9 @@ fn render_tools_card(
                 ))
             })
             .children(tool_rows),
-        SharedString::from(format!("settings-card-2-{route_seq}")),
+        SharedString::from(format!("settings-card-3-{route_seq}")),
         16.0,
-        stagger_delay_ms(2, STAGGER_STEP_MS),
+        stagger_delay_ms(3, STAGGER_STEP_MS),
         PANEL_ENTRANCE_MS,
     )
     .into_any_element()
@@ -1107,10 +1376,12 @@ fn render_tool_row(
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn render_sticky_footer_bar(
     store_entity: &Entity<AppStore>,
     output_dir_input: &Entity<InputState>,
     proxy_input: &Entity<InputState>,
+    cookies_file_input: &Entity<InputState>,
     concurrency_slider: &Entity<SliderState>,
     is_dirty: bool,
     cx: &App,
@@ -1128,6 +1399,7 @@ fn render_sticky_footer_bar(
     let revert_store = store_entity.clone();
     let revert_out = output_dir_input.clone();
     let revert_proxy = proxy_input.clone();
+    let revert_cookies_file = cookies_file_input.clone();
     let revert_slider = concurrency_slider.clone();
     let apply_store = store_entity.clone();
 
@@ -1213,6 +1485,17 @@ fn render_sticky_footer_bar(
                                                     revert_proxy.update(cx, |i, cx| {
                                                         i.set_value(
                                                             cfg.proxy_url.unwrap_or_default(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                    revert_cookies_file.update(cx, |i, cx| {
+                                                        i.set_value(
+                                                            cfg.cookies_file_path
+                                                                .map(|p| {
+                                                                    p.to_string_lossy().to_string()
+                                                                })
+                                                                .unwrap_or_default(),
                                                             window,
                                                             cx,
                                                         );

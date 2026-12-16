@@ -347,6 +347,14 @@ impl Default for DownloadOptions {
     }
 }
 
+/// Cookie source passed to `yt-dlp` (`--cookies` or `--cookies-from-browser`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YtDlpCookies<'a> {
+    None,
+    File(&'a Path),
+    Browser(&'a str),
+}
+
 /// Trait for building concrete `yt-dlp` command-line arguments from a download specification.
 pub trait YtDlpArgsBuilder {
     fn build_download_args(
@@ -355,6 +363,8 @@ pub trait YtDlpArgsBuilder {
         target_dir: &Path,
         ffmpeg_location: Option<&Path>,
         proxy: Option<&str>,
+        cookies: YtDlpCookies<'_>,
+        output_template_override: Option<&str>,
     ) -> Vec<String>;
 }
 
@@ -365,7 +375,14 @@ impl YtDlpArgsBuilder for DownloadOptions {
         target_dir: &Path,
         ffmpeg_location: Option<&Path>,
         proxy: Option<&str>,
+        cookies: YtDlpCookies<'_>,
+        output_template_override: Option<&str>,
     ) -> Vec<String> {
+        let output_template = output_template_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("%(title).180B.%(ext)s");
+
         let mut args = vec![
             "--no-playlist".to_string(),
             "--no-warnings".to_string(),
@@ -381,7 +398,7 @@ impl YtDlpArgsBuilder for DownloadOptions {
             "-P".to_string(),
             target_dir.to_string_lossy().to_string(),
             "-o".to_string(),
-            "%(title).180B.%(ext)s".to_string(),
+            output_template.to_string(),
         ];
 
         if let Some(ffmpeg) = ffmpeg_location {
@@ -392,6 +409,23 @@ impl YtDlpArgsBuilder for DownloadOptions {
         if let Some(proxy_url) = proxy.map(str::trim).filter(|p| !p.is_empty()) {
             args.push("--proxy".to_string());
             args.push(proxy_url.to_string());
+        }
+
+        match cookies {
+            YtDlpCookies::None => {}
+            YtDlpCookies::File(path) => {
+                if !path.as_os_str().is_empty() {
+                    args.push("--cookies".to_string());
+                    args.push(path.to_string_lossy().to_string());
+                }
+            }
+            YtDlpCookies::Browser(browser) => {
+                let trimmed = browser.trim();
+                if !trimmed.is_empty() {
+                    args.push("--cookies-from-browser".to_string());
+                    args.push(trimmed.to_string());
+                }
+            }
         }
 
         match (self.media_kind, self.format, self.quality) {
@@ -700,6 +734,9 @@ impl MediaUrlNormalizer for DefaultUrlNormalizer {
         if trimmed.is_empty() {
             return None;
         }
+        if let Some(spotify_url) = crate::core::resolver::normalize_spotify_uri(trimmed) {
+            return Some(spotify_url);
+        }
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             // Minimal sanity check for a host after scheme
             let rest = trimmed
@@ -767,14 +804,19 @@ mod tests {
             Path::new("/tmp/music"),
             Some(Path::new("/usr/bin/ffmpeg")),
             Some("socks5://127.0.0.1:1080"),
+            YtDlpCookies::Browser("chrome"),
+            Some("Rick Astley - Never Gonna Give You Up.%(ext)s"),
         );
-        assert!(args.contains(&"--extract-audio".to_string()));
-        assert!(args.contains(&"mp3".to_string()));
-        assert!(args.contains(&"320K".to_string()));
-        assert!(args.contains(&"--embed-metadata".to_string()));
-        assert!(args.contains(&"--embed-thumbnail".to_string()));
-        assert!(args.contains(&"--proxy".to_string()));
-        assert!(args.contains(&"--ffmpeg-location".to_string()));
+        assert!(args.iter().any(|a| a == "--extract-audio"));
+        assert!(args.iter().any(|a| a == "mp3"));
+        assert!(args.iter().any(|a| a == "320K"));
+        assert!(args.iter().any(|a| a == "--embed-metadata"));
+        assert!(args.iter().any(|a| a == "--embed-thumbnail"));
+        assert!(args.iter().any(|a| a == "--proxy"));
+        assert!(args.iter().any(|a| a == "--cookies-from-browser"));
+        assert!(args.iter().any(|a| a == "chrome"));
+        assert!(args.iter().any(|a| a == "Rick Astley - Never Gonna Give You Up.%(ext)s"));
+        assert!(args.iter().any(|a| a == "--ffmpeg-location"));
     }
 
     #[test]
@@ -793,11 +835,15 @@ mod tests {
             Path::new("/tmp/videos"),
             None,
             None,
+            YtDlpCookies::File(Path::new("/tmp/cookies.txt")),
+            None,
         );
-        assert!(args.contains(&"--merge-output-format".to_string()));
-        assert!(args.contains(&"mp4".to_string()));
+        assert!(args.iter().any(|a| a == "--merge-output-format"));
+        assert!(args.iter().any(|a| a == "mp4"));
         assert!(args.iter().any(|a| a.contains("height<=1080")));
-        assert!(args.contains(&"--embed-subs".to_string()));
+        assert!(args.iter().any(|a| a == "--embed-subs"));
+        assert!(args.iter().any(|a| a == "--cookies"));
+        assert!(args.iter().any(|a| a == "/tmp/cookies.txt"));
         assert!(!args.contains(&"--extract-audio".to_string()));
     }
 

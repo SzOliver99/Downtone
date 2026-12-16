@@ -14,7 +14,11 @@ use crate::core::installer::{
 };
 use crate::core::models::{
     DefaultUrlNormalizer, MediaUrlNormalizer, ProgressUpdate, QueueItem, QueueStatus,
-    ResolvedTrack, YtDlpArgsBuilder,
+    ResolvedTrack, YtDlpArgsBuilder, YtDlpCookies,
+};
+use crate::core::resolver::{
+    YouTubeCandidate, build_youtube_search_query, is_external_music_url,
+    resolve_external_music_url, sanitize_track_filename, select_best_youtube_match,
 };
 
 /// Result produced when a media download completes successfully.
@@ -131,79 +135,55 @@ impl<P: DependencyProvisioner> YtDlpEngine<P> {
             Some(PathBuf::from(raw))
         }
     }
-}
 
-fn parse_opt_u64(raw: &str) -> Option<u64> {
-    let cleaned = raw.trim();
-    if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("NA") || cleaned == "None" {
-        return None;
+    /// Resolve effective cookie source for `yt-dlp`, preferring an explicit `cookies.txt` file
+    /// over `--cookies-from-browser`.
+    fn resolve_cookies(config: &AppConfig) -> YtDlpCookies<'_> {
+        if let Some(path) = config
+            .cookies_file_path
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            return YtDlpCookies::File(path);
+        }
+        if let Some(browser) = config.cookies_from_browser.yt_dlp_arg() {
+            return YtDlpCookies::Browser(browser);
+        }
+        YtDlpCookies::None
     }
-    cleaned
-        .parse::<u64>()
-        .ok()
-        .or_else(|| cleaned.parse::<f64>().ok().map(|v| v.max(0.0) as u64))
-}
 
-fn parse_opt_f64(raw: &str) -> Option<f64> {
-    let cleaned = raw.trim();
-    if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("NA") || cleaned == "None" {
-        return None;
+    fn apply_cookie_args(cmd: &mut Command, cookies: YtDlpCookies<'_>) {
+        match cookies {
+            YtDlpCookies::None => {}
+            YtDlpCookies::File(path) => {
+                cmd.arg("--cookies").arg(path);
+            }
+            YtDlpCookies::Browser(browser) => {
+                cmd.args(["--cookies-from-browser", browser]);
+            }
+        }
     }
-    cleaned.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
-}
 
-#[derive(Debug, Deserialize)]
-struct YtDlpJsonRoot {
-    #[serde(rename = "_type")]
-    entry_type: Option<String>,
-    id: Option<String>,
-    title: Option<String>,
-    webpage_url: Option<String>,
-    url: Option<String>,
-    uploader: Option<String>,
-    channel: Option<String>,
-    thumbnail: Option<String>,
-    thumbnails: Option<Vec<YtDlpThumbnail>>,
-    duration: Option<f64>,
-    filesize: Option<u64>,
-    filesize_approx: Option<u64>,
-    entries: Option<Vec<Option<YtDlpJsonEntry>>>,
-}
-
-#[derive(Debug, Deserialize)]
-struct YtDlpJsonEntry {
-    id: Option<String>,
-    title: Option<String>,
-    webpage_url: Option<String>,
-    url: Option<String>,
-    uploader: Option<String>,
-    channel: Option<String>,
-    thumbnail: Option<String>,
-    thumbnails: Option<Vec<YtDlpThumbnail>>,
-    duration: Option<f64>,
-    filesize: Option<u64>,
-    filesize_approx: Option<u64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct YtDlpThumbnail {
-    url: Option<String>,
-}
-
-fn pick_thumbnail(direct: Option<String>, list: Option<Vec<YtDlpThumbnail>>) -> Option<String> {
-    if direct.as_deref().is_some_and(|s| !s.is_empty()) {
-        return direct;
+    /// Detect `yt-dlp` browser-cookie extraction failures (such as Windows Chromium DPAPI
+    /// App-Bound Encryption or locked Chrome cookie databases) so we can safely retry without cookies.
+    pub fn is_browser_cookie_error(stderr: &str) -> bool {
+        let lower = stderr.to_ascii_lowercase();
+        lower.contains("failed to decrypt with dpapi")
+            || lower.contains("could not copy chrome cookie database")
+            || (lower.contains("could not copy") && lower.contains("cookie"))
+            || (lower.contains("could not find") && lower.contains("cookies database"))
+            || (lower.contains("cannot decrypt") && lower.contains("cookie"))
+            || (lower.contains("keyring") && lower.contains("cookie"))
+            || (lower.contains("permission denied") && lower.contains("cookie"))
+            || lower.contains("yt-dlp/issues/10927")
     }
-    list.and_then(|mut thumbs| thumbs.pop().and_then(|t| t.url))
-}
 
-#[async_trait]
-impl<P: DependencyProvisioner + 'static> MediaExtractor for YtDlpEngine<P> {
-    async fn inspect_url(&self, url: &str, config: &AppConfig) -> Result<Vec<ResolvedTrack>> {
-        let yt_dlp = self
-            .resolve_yt_dlp(config)
-            .map_err(|e| anyhow!(e.to_string()))?;
-
+    async fn run_yt_dlp_json(
+        yt_dlp: &Path,
+        target: &str,
+        proxy: Option<&str>,
+        cookies: YtDlpCookies<'_>,
+    ) -> Result<std::process::Output> {
         let mut cmd = Command::new(yt_dlp);
         cmd.args([
             "-J",
@@ -212,121 +192,106 @@ impl<P: DependencyProvisioner + 'static> MediaExtractor for YtDlpEngine<P> {
             "--socket-timeout",
             "15",
         ]);
-        if let Some(proxy) = config
-            .proxy_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            cmd.args(["--proxy", proxy]);
+        if let Some(proxy_url) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.args(["--proxy", proxy_url]);
         }
-        cmd.arg(url);
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        Self::apply_cookie_args(&mut cmd, cookies);
+        cmd.arg(target)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         configure_background_command(&mut cmd);
 
-        let output = cmd
-            .output()
+        cmd.output()
             .await
-            .context("failed to execute yt-dlp for metadata extraction")?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(anyhow!(if stderr.is_empty() {
-                format!("yt-dlp failed with exit code {:?}", output.status.code())
-            } else {
-                stderr
-            }));
-        }
-
-        let root: YtDlpJsonRoot = serde_json::from_slice(&output.stdout)
-            .context("failed to parse yt-dlp metadata JSON")?;
-
-        let is_playlist = root.entry_type.as_deref() == Some("playlist")
-            || root.entries.as_ref().is_some_and(|e| !e.is_empty());
-
-        if is_playlist {
-            let mut tracks = Vec::new();
-            for entry in root.entries.unwrap_or_default().into_iter().flatten() {
-                let raw_url = entry
-                    .webpage_url
-                    .or(entry.url)
-                    .or(entry.id)
-                    .unwrap_or_default();
-                let Some(normalized_url) = self.normalizer.normalize(&raw_url) else {
-                    continue;
-                };
-                let title = entry
-                    .title
-                    .filter(|t| !t.trim().is_empty())
-                    .unwrap_or_else(|| normalized_url.clone());
-
-                tracks.push(ResolvedTrack {
-                    url: normalized_url,
-                    title,
-                    uploader: entry.uploader.or(entry.channel),
-                    thumbnail: pick_thumbnail(entry.thumbnail, entry.thumbnails),
-                    duration_secs: entry.duration.map(|d| d.max(0.0) as u64),
-                    filesize_approx: entry.filesize.or(entry.filesize_approx),
-                });
-            }
-            return Ok(tracks);
-        }
-
-        let raw_url = root
-            .webpage_url
-            .or(root.url)
-            .or(root.id)
-            .unwrap_or_else(|| url.to_string());
-        let normalized_url = self
-            .normalizer
-            .normalize(&raw_url)
-            .unwrap_or_else(|| url.to_string());
-        let title = root
-            .title
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| normalized_url.clone());
-
-        Ok(vec![ResolvedTrack {
-            url: normalized_url,
-            title,
-            uploader: root.uploader.or(root.channel),
-            thumbnail: pick_thumbnail(root.thumbnail, root.thumbnails),
-            duration_secs: root.duration.map(|d| d.max(0.0) as u64),
-            filesize_approx: root.filesize.or(root.filesize_approx),
-        }])
+            .context("failed to execute yt-dlp for metadata extraction")
     }
-}
 
-#[async_trait]
-impl<P: DependencyProvisioner + 'static> MediaDownloader for YtDlpEngine<P> {
-    async fn download(
+    /// Resolve a Spotify / Apple Music / Deezer track to the closest YouTube audio URL using
+    /// `yt-dlp` flat search and duration/title scoring, falling back to `ytsearch1:`.
+    async fn resolve_youtube_match_for_track(
         &self,
+        yt_dlp: &Path,
         item: &QueueItem,
-        target_dir: &Path,
         config: &AppConfig,
-        cancel: CancellationToken,
-        on_progress: ProgressCallback,
+    ) -> String {
+        let query = build_youtube_search_query(item.uploader.as_deref(), &item.title);
+        let search_arg = format!("ytsearch5:{query}");
+        let cookies = Self::resolve_cookies(config);
+
+        let mut output =
+            Self::run_yt_dlp_json(yt_dlp, &search_arg, config.proxy_url.as_deref(), cookies).await;
+        if let Ok(ref out) = output
+            && !out.status.success()
+            && matches!(cookies, YtDlpCookies::Browser(_))
+            && Self::is_browser_cookie_error(&String::from_utf8_lossy(&out.stderr))
+        {
+            output = Self::run_yt_dlp_json(
+                yt_dlp,
+                &search_arg,
+                config.proxy_url.as_deref(),
+                YtDlpCookies::None,
+            )
+            .await;
+        }
+
+        if let Ok(out) = output
+            && out.status.success()
+            && let Ok(root) = serde_json::from_slice::<YtDlpJsonRoot>(&out.stdout)
+        {
+            let candidates: Vec<YouTubeCandidate> = root
+                .entries
+                .unwrap_or_default()
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| {
+                    let raw = entry.webpage_url.or(entry.url).or(entry.id)?;
+                    let url = self.normalizer.normalize(&raw)?;
+                    let title = entry.title.filter(|t| !t.trim().is_empty())?;
+                    Some(YouTubeCandidate {
+                        url,
+                        title,
+                        channel: entry.channel.or(entry.uploader),
+                        duration_secs: entry.duration.map(|d| d.max(0.0) as u64),
+                    })
+                })
+                .collect();
+
+            if let Some(best_url) = select_best_youtube_match(
+                &candidates,
+                &item.title,
+                item.uploader.as_deref(),
+                item.duration_secs,
+            ) {
+                return best_url;
+            }
+        }
+
+        format!("ytsearch1:{query}")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_yt_dlp_download(
+        yt_dlp: &Path,
+        item: &QueueItem,
+        download_target: &str,
+        target_dir: &Path,
+        ffmpeg: Option<&Path>,
+        proxy: Option<&str>,
+        cookies: YtDlpCookies<'_>,
+        output_template_override: Option<&str>,
+        cancel: &CancellationToken,
+        on_progress: &ProgressCallback,
     ) -> std::result::Result<DownloadArtifact, DownloadError> {
-        let yt_dlp = self.resolve_yt_dlp(config)?;
-        let ffmpeg = self.resolve_ffmpeg(config);
-
-        tokio::fs::create_dir_all(target_dir)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to create target download directory {}",
-                    target_dir.display()
-                )
-            })?;
-
         let args = item.options.build_download_args(
-            &item.url,
+            download_target,
             target_dir,
-            ffmpeg.as_deref(),
-            config.proxy_url.as_deref(),
+            ffmpeg,
+            proxy,
+            cookies,
+            output_template_override,
         );
 
-        let mut cmd = Command::new(&yt_dlp);
+        let mut cmd = Command::new(yt_dlp);
         cmd.args(&args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -440,6 +405,237 @@ impl<P: DependencyProvisioner + 'static> MediaDownloader for YtDlpEngine<P> {
     }
 }
 
+fn parse_opt_u64(raw: &str) -> Option<u64> {
+    let cleaned = raw.trim();
+    if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("NA") || cleaned == "None" {
+        return None;
+    }
+    cleaned
+        .parse::<u64>()
+        .ok()
+        .or_else(|| cleaned.parse::<f64>().ok().map(|v| v.max(0.0) as u64))
+}
+
+fn parse_opt_f64(raw: &str) -> Option<f64> {
+    let cleaned = raw.trim();
+    if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("NA") || cleaned == "None" {
+        return None;
+    }
+    cleaned.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+#[derive(Debug, Deserialize)]
+struct YtDlpJsonRoot {
+    #[serde(rename = "_type")]
+    entry_type: Option<String>,
+    id: Option<String>,
+    title: Option<String>,
+    webpage_url: Option<String>,
+    url: Option<String>,
+    uploader: Option<String>,
+    channel: Option<String>,
+    thumbnail: Option<String>,
+    thumbnails: Option<Vec<YtDlpThumbnail>>,
+    duration: Option<f64>,
+    filesize: Option<u64>,
+    filesize_approx: Option<u64>,
+    entries: Option<Vec<Option<YtDlpJsonEntry>>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct YtDlpJsonEntry {
+    id: Option<String>,
+    title: Option<String>,
+    webpage_url: Option<String>,
+    url: Option<String>,
+    uploader: Option<String>,
+    channel: Option<String>,
+    thumbnail: Option<String>,
+    thumbnails: Option<Vec<YtDlpThumbnail>>,
+    duration: Option<f64>,
+    filesize: Option<u64>,
+    filesize_approx: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct YtDlpThumbnail {
+    url: Option<String>,
+}
+
+fn pick_thumbnail(direct: Option<String>, list: Option<Vec<YtDlpThumbnail>>) -> Option<String> {
+    if direct.as_deref().is_some_and(|s| !s.is_empty()) {
+        return direct;
+    }
+    list.and_then(|mut thumbs| thumbs.pop().and_then(|t| t.url))
+}
+
+#[async_trait]
+impl<P: DependencyProvisioner + 'static> MediaExtractor for YtDlpEngine<P> {
+    async fn inspect_url(&self, url: &str, config: &AppConfig) -> Result<Vec<ResolvedTrack>> {
+        if is_external_music_url(url) {
+            return resolve_external_music_url(url, config).await;
+        }
+
+        let yt_dlp = self
+            .resolve_yt_dlp(config)
+            .map_err(|e| anyhow!(e.to_string()))?;
+
+        let cookies = Self::resolve_cookies(config);
+        let mut output =
+            Self::run_yt_dlp_json(&yt_dlp, url, config.proxy_url.as_deref(), cookies).await?;
+
+        if !output.status.success()
+            && matches!(cookies, YtDlpCookies::Browser(_))
+            && Self::is_browser_cookie_error(&String::from_utf8_lossy(&output.stderr))
+        {
+            output = Self::run_yt_dlp_json(
+                &yt_dlp,
+                url,
+                config.proxy_url.as_deref(),
+                YtDlpCookies::None,
+            )
+            .await?;
+        }
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(anyhow!(if stderr.is_empty() {
+                format!("yt-dlp failed with exit code {:?}", output.status.code())
+            } else {
+                stderr
+            }));
+        }
+
+        let root: YtDlpJsonRoot = serde_json::from_slice(&output.stdout)
+            .context("failed to parse yt-dlp metadata JSON")?;
+
+        let is_playlist = root.entry_type.as_deref() == Some("playlist")
+            || root.entries.as_ref().is_some_and(|e| !e.is_empty());
+
+        if is_playlist {
+            let mut tracks = Vec::new();
+            for entry in root.entries.unwrap_or_default().into_iter().flatten() {
+                let raw_url = entry
+                    .webpage_url
+                    .or(entry.url)
+                    .or(entry.id)
+                    .unwrap_or_default();
+                let Some(normalized_url) = self.normalizer.normalize(&raw_url) else {
+                    continue;
+                };
+                let title = entry
+                    .title
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| normalized_url.clone());
+
+                tracks.push(ResolvedTrack {
+                    url: normalized_url,
+                    title,
+                    uploader: entry.uploader.or(entry.channel),
+                    thumbnail: pick_thumbnail(entry.thumbnail, entry.thumbnails),
+                    duration_secs: entry.duration.map(|d| d.max(0.0) as u64),
+                    filesize_approx: entry.filesize.or(entry.filesize_approx),
+                });
+            }
+            return Ok(tracks);
+        }
+
+        let raw_url = root
+            .webpage_url
+            .or(root.url)
+            .or(root.id)
+            .unwrap_or_else(|| url.to_string());
+        let normalized_url = self
+            .normalizer
+            .normalize(&raw_url)
+            .unwrap_or_else(|| url.to_string());
+        let title = root
+            .title
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| normalized_url.clone());
+
+        Ok(vec![ResolvedTrack {
+            url: normalized_url,
+            title,
+            uploader: root.uploader.or(root.channel),
+            thumbnail: pick_thumbnail(root.thumbnail, root.thumbnails),
+            duration_secs: root.duration.map(|d| d.max(0.0) as u64),
+            filesize_approx: root.filesize.or(root.filesize_approx),
+        }])
+    }
+}
+
+#[async_trait]
+impl<P: DependencyProvisioner + 'static> MediaDownloader for YtDlpEngine<P> {
+    async fn download(
+        &self,
+        item: &QueueItem,
+        target_dir: &Path,
+        config: &AppConfig,
+        cancel: CancellationToken,
+        on_progress: ProgressCallback,
+    ) -> std::result::Result<DownloadArtifact, DownloadError> {
+        let yt_dlp = self.resolve_yt_dlp(config)?;
+        let ffmpeg = self.resolve_ffmpeg(config);
+
+        tokio::fs::create_dir_all(target_dir)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to create target download directory {}",
+                    target_dir.display()
+                )
+            })?;
+
+        let (download_target, output_template_override) = if is_external_music_url(&item.url) {
+            let matched = self
+                .resolve_youtube_match_for_track(&yt_dlp, item, config)
+                .await;
+            let stem = sanitize_track_filename(item.uploader.as_deref(), &item.title);
+            (matched, Some(format!("{stem}.%(ext)s")))
+        } else {
+            (item.url.clone(), None)
+        };
+
+        let cookies = Self::resolve_cookies(config);
+        match Self::execute_yt_dlp_download(
+            &yt_dlp,
+            item,
+            &download_target,
+            target_dir,
+            ffmpeg.as_deref(),
+            config.proxy_url.as_deref(),
+            cookies,
+            output_template_override.as_deref(),
+            &cancel,
+            &on_progress,
+        )
+        .await
+        {
+            Err(DownloadError::ProcessFailed(ref reason))
+                if matches!(cookies, YtDlpCookies::Browser(_))
+                    && Self::is_browser_cookie_error(reason)
+                    && !cancel.is_cancelled() =>
+            {
+                Self::execute_yt_dlp_download(
+                    &yt_dlp,
+                    item,
+                    &download_target,
+                    target_dir,
+                    ffmpeg.as_deref(),
+                    config.proxy_url.as_deref(),
+                    YtDlpCookies::None,
+                    output_template_override.as_deref(),
+                    &cancel,
+                    &on_progress,
+                )
+                .await
+            }
+            other => other,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,5 +662,18 @@ mod tests {
             .expect("valid progress");
         assert_eq!(update.total_bytes, Some(5_000_000));
         assert_eq!(update.status, QueueStatus::Processing);
+    }
+
+    #[test]
+    fn detects_browser_cookie_dpapi_and_lock_errors() {
+        assert!(YtDlpEngine::<SystemProvisioner>::is_browser_cookie_error(
+            "ERROR: Failed to decrypt with DPAPI. See https://github.com/yt-dlp/yt-dlp/issues/10927"
+        ));
+        assert!(YtDlpEngine::<SystemProvisioner>::is_browser_cookie_error(
+            "ERROR: Could not copy Chrome cookie database."
+        ));
+        assert!(!YtDlpEngine::<SystemProvisioner>::is_browser_cookie_error(
+            "ERROR: Video unavailable"
+        ));
     }
 }

@@ -102,6 +102,7 @@ struct AppShell {
     bulk_textarea: Entity<TextareaState>,
     output_dir_input: Entity<InputState>,
     proxy_input: Entity<InputState>,
+    cookies_file_input: Entity<InputState>,
     concurrency_slider: Entity<SliderState>,
     last_locale: String,
     _subscriptions: Vec<Subscription>,
@@ -148,6 +149,14 @@ impl AppShell {
                 .placeholder(rust_i18n::t!("settings.proxy_placeholder").to_string());
             if let Some(proxy) = &initial_config.proxy_url {
                 state.set_value(proxy.clone(), window, cx);
+            }
+            state
+        });
+        let cookies_file_input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx)
+                .placeholder(rust_i18n::t!("settings.cookies_file_placeholder").to_string());
+            if let Some(path) = &initial_config.cookies_file_path {
+                state.set_value(path.to_string_lossy().to_string(), window, cx);
             }
             state
         });
@@ -235,6 +244,28 @@ impl AppShell {
             ));
         }
 
+        // Wire Settings Cookies File input -> draft_config
+        {
+            let store_h = store.clone();
+            subscriptions.push(cx.subscribe_in(
+                &cookies_file_input,
+                window,
+                move |_this, state, ev, _window, cx| {
+                    if let InputEvent::Change = ev {
+                        let raw = state.read(cx).value().trim().to_string();
+                        store_h.update(cx, |s, cx| {
+                            s.draft_config.cookies_file_path = if raw.is_empty() {
+                                None
+                            } else {
+                                Some(PathBuf::from(raw))
+                            };
+                            cx.notify();
+                        });
+                    }
+                },
+            ));
+        }
+
         // Wire Settings Concurrency slider -> draft_config
         {
             let store_h = store.clone();
@@ -262,6 +293,7 @@ impl AppShell {
             bulk_textarea,
             output_dir_input,
             proxy_input,
+            cookies_file_input,
             concurrency_slider,
             last_locale,
             _subscriptions: subscriptions,
@@ -299,6 +331,13 @@ impl AppShell {
         self.proxy_input.update(cx, |i, cx| {
             i.set_placeholder(
                 rust_i18n::t!("settings.proxy_placeholder").to_string(),
+                window,
+                cx,
+            );
+        });
+        self.cookies_file_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                rust_i18n::t!("settings.cookies_file_placeholder").to_string(),
                 window,
                 cx,
             );
@@ -344,6 +383,7 @@ impl Render for AppShell {
                 &self.store,
                 &self.output_dir_input,
                 &self.proxy_input,
+                &self.cookies_file_input,
                 &self.concurrency_slider,
                 cx,
             )
@@ -542,6 +582,14 @@ mod i18n_tests {
             rust_i18n::t!("toast.tool_restart_required", tool = "ffmpeg"),
             "ffmpeg was installed. Please restart Downtone to be able to use it."
         );
+        assert_eq!(
+            rust_i18n::t!("settings.sources_title"),
+            "Music Sources & Site Access"
+        );
+        assert_eq!(
+            rust_i18n::t!("settings.cookies_label"),
+            "Browser Cookies for yt-dlp"
+        );
 
         rust_i18n::set_locale("hu");
         assert_eq!(rust_i18n::t!("nav.dashboard"), "Letöltések");
@@ -574,6 +622,14 @@ mod i18n_tests {
         assert_eq!(
             rust_i18n::t!("toast.tool_restart_required", tool = "ffmpeg"),
             "A(z) ffmpeg telepítve lett. Indítsd újra a Downtone-t a használatához."
+        );
+        assert_eq!(
+            rust_i18n::t!("settings.sources_title"),
+            "Zeneforrások és oldalhozzáférés"
+        );
+        assert_eq!(
+            rust_i18n::t!("settings.cookies_label"),
+            "Böngésző sütik (yt-dlp)"
         );
 
         rust_i18n::set_locale("en");

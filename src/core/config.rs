@@ -40,6 +40,64 @@ pub enum ThemePreference {
     Dark,
 }
 
+/// Optional browser whose cookies `yt-dlp` reads via `--cookies-from-browser` to unlock
+/// age-restricted YouTube videos, bot checks, Instagram, X, and other login-gated sites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum BrowserCookiesSource {
+    #[default]
+    None,
+    Chrome,
+    Edge,
+    Firefox,
+    Brave,
+    Opera,
+    Vivaldi,
+}
+
+impl BrowserCookiesSource {
+    pub const ALL: &'static [BrowserCookiesSource] = &[
+        BrowserCookiesSource::None,
+        BrowserCookiesSource::Chrome,
+        BrowserCookiesSource::Edge,
+        BrowserCookiesSource::Firefox,
+        BrowserCookiesSource::Brave,
+        BrowserCookiesSource::Opera,
+        BrowserCookiesSource::Vivaldi,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Chrome => "chrome",
+            Self::Edge => "edge",
+            Self::Firefox => "firefox",
+            Self::Brave => "brave",
+            Self::Opera => "opera",
+            Self::Vivaldi => "vivaldi",
+        }
+    }
+
+    pub fn yt_dlp_arg(&self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            other => Some(other.as_str()),
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::None => "Off",
+            Self::Chrome => "Chrome",
+            Self::Edge => "Edge",
+            Self::Firefox => "Firefox",
+            Self::Brave => "Brave",
+            Self::Opera => "Opera",
+            Self::Vivaldi => "Vivaldi",
+        }
+    }
+}
+
 /// Persistent application configuration saved to OS-specific config directory
 /// (e.g. `~/.config/downtone/config.toml` on Linux).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +119,8 @@ pub struct AppConfig {
     pub embed_thumbnail: bool,
     pub embed_subtitles: bool,
     pub proxy_url: Option<String>,
+    pub cookies_from_browser: BrowserCookiesSource,
+    pub cookies_file_path: Option<PathBuf>,
     pub yt_dlp_path_override: Option<PathBuf>,
     pub ffmpeg_path_override: Option<PathBuf>,
 }
@@ -90,6 +150,8 @@ impl Default for AppConfig {
             embed_thumbnail: true,
             embed_subtitles: false,
             proxy_url: None,
+            cookies_from_browser: BrowserCookiesSource::None,
+            cookies_file_path: None,
             yt_dlp_path_override: None,
             ffmpeg_path_override: None,
         }

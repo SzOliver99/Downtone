@@ -13,6 +13,9 @@ use crate::core::models::{
     DefaultUrlNormalizer, DownloadOptions, HistoryEntry, MediaUrlNormalizer, ProgressUpdate,
     QueueItem, QueueStatus, ResolvedTrack, StorageStats,
 };
+use crate::core::resolver::{
+    ExternalMusicResource, is_external_music_url, parse_external_music_url,
+};
 use crate::core::storage::{HistoryRepository, QueueRepository};
 use crate::core::updater::{
     UpdateApplyOutcome, UpdateInfo, check_for_update, download_and_apply_update,
@@ -503,9 +506,14 @@ where
             return;
         };
 
-        // If the URL looks like a playlist, expand it via yt-dlp --flat-playlist first
-        let looks_like_playlist = url.contains("list=") || url.contains("/playlist");
-        if looks_like_playlist {
+        // Auto-expand playlists, Spotify/Apple Music/Deezer albums & playlists, and Spotify short links
+        let should_expand = url.contains("list=")
+            || url.contains("/playlist")
+            || matches!(
+                parse_external_music_url(&url),
+                Some(ref r) if r.is_collection() || matches!(r, ExternalMusicResource::SpotifyShortLink(_))
+            );
+        if should_expand {
             let cfg = self.config.read().await.clone();
             match self.engine.inspect_url(&url, &cfg).await {
                 Ok(tracks) if !tracks.is_empty() => {
@@ -734,23 +742,45 @@ where
                     .await;
                 this.emit_queue_snapshot().await;
 
-                if let Ok(tracks) = this.engine.inspect_url(&current_item.url, &cfg).await
-                    && let Some(meta) = tracks.into_iter().next()
-                {
-                    let _ = this
-                        .queue_repo
-                        .update_metadata(
-                            id,
-                            &meta.title,
-                            meta.uploader.as_deref(),
-                            meta.thumbnail.as_deref(),
-                            meta.duration_secs,
-                        )
+                match this.engine.inspect_url(&current_item.url, &cfg).await {
+                    Ok(tracks) => {
+                        if let Some(meta) = tracks.into_iter().next() {
+                            let _ = this
+                                .queue_repo
+                                .update_metadata(
+                                    id,
+                                    &meta.title,
+                                    meta.uploader.as_deref(),
+                                    meta.thumbnail.as_deref(),
+                                    meta.duration_secs,
+                                )
+                                .await;
+                            current_item.title = meta.title;
+                            current_item.uploader = meta.uploader;
+                            current_item.thumbnail = meta.thumbnail;
+                            current_item.duration_secs = meta.duration_secs;
+                        }
+                    }
+                    Err(err) if is_external_music_url(&current_item.url) => {
+                        this.active_tasks.lock().await.remove(&id);
+                        let err_msg = err.to_string();
+                        let _ = this
+                            .queue_repo
+                            .update_status(id, QueueStatus::Failed, Some(&err_msg))
+                            .await;
+                        this.emit_queue_snapshot().await;
+                        this.emit_speed_snapshot().await;
+                        this.emit(EngineEvent::Notice {
+                            level: NoticeLevel::Error,
+                            message: format!(
+                                "Failed ({}): {err_msg}",
+                                current_item.display_title()
+                            ),
+                        })
                         .await;
-                    current_item.title = meta.title;
-                    current_item.uploader = meta.uploader;
-                    current_item.thumbnail = meta.thumbnail;
-                    current_item.duration_secs = meta.duration_secs;
+                        return;
+                    }
+                    Err(_) => {}
                 }
             }
 
