@@ -205,7 +205,10 @@ pub fn open_sudo_password_modal(
                                     .text_color(fg)
                                     .child(rust_i18n::t!("sudo_modal.password_label").to_string()),
                             )
-                            .child(Input::new(&password_input).mask_toggle())
+                            .child(crate::ui::blur_on_click_out(
+                                &password_input,
+                                Input::new(&password_input).mask_toggle(),
+                            ))
                             .when_some(validation_error, |d, err| {
                                 d.child(div().text_xs().text_color(danger).child(err))
                             }),

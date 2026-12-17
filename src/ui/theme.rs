@@ -198,8 +198,8 @@ pub fn apply_theme(pref: ThemePreference, window: Option<&mut Window>, cx: &mut 
     // Apply cURLFetch palette refinements in a second `Theme::update` pass so they
     // layer cleanly over the freshly loaded light/dark mode tokens.
     Theme::update(cx, |theme| {
-        theme.radius = px(10.0);
-        theme.radius_lg = px(14.0);
+        theme.radius = px(8.0);
+        theme.radius_lg = px(12.0);
         theme.shadow = true;
 
         if theme.is_dark() {

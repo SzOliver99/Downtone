@@ -93,6 +93,7 @@ pub fn render_dashboard(store_entity: &Entity<AppStore>, cx: &App) -> impl IntoE
 
         fade_slide_in_delayed(
             div()
+                .id(SharedString::from(format!("dash-stat-card-{idx}")))
                 .p_4()
                 .rounded(px(12.0))
                 .bg(muted)
@@ -400,7 +401,7 @@ pub fn render_dashboard(store_entity: &Entity<AppStore>, cx: &App) -> impl IntoE
                                 .on_click(move |_ev, _window, cx| {
                                     clear_store.read(cx).orchestrator.send(
                                         EngineCommand::ClearQueue {
-                                            include_active: false,
+                                            include_active: true,
                                         },
                                     );
                                 }),

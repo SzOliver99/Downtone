@@ -16,7 +16,6 @@ use gpui_kit::{
 use crate::core::config::{AppConfig, BrowserCookiesSource, Locale, ThemePreference};
 use crate::core::installer::{ExternalTool, SystemProvisioner, ToolStatus};
 use crate::core::models::{AudioFormat, AudioQuality, MediaKind, VideoFormat, VideoQuality};
-use crate::core::service::EngineCommand;
 use crate::core::updater::CURRENT_VERSION;
 use crate::ui::components::sudo_password_modal::open_sudo_password_modal;
 use crate::ui::motion::{
@@ -46,6 +45,7 @@ pub fn render_settings(
     let route_seq = store.route_transition_seq;
     let draft = store.draft_config.clone();
     let tools = store.tools.clone();
+    let checking_tools = store.checking_tools;
     let installing_tools = store.installing_tools.clone();
     let restart_required_tools = store.restart_required_tools.clone();
     let is_dirty = store.draft_config != store.config;
@@ -71,6 +71,7 @@ pub fn render_settings(
     let tools_card = render_tools_card(
         store_entity,
         tools,
+        checking_tools,
         &installing_tools,
         &restart_required_tools,
         route_seq,
@@ -496,7 +497,12 @@ fn render_engine_card(
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(div().flex_1().child(Input::new(output_dir_input)))
+                            .child(
+                                div().flex_1().child(crate::ui::blur_on_click_out(
+                                    output_dir_input,
+                                    Input::new(output_dir_input),
+                                )),
+                            )
                             .child(
                                 Button::new("set-browse-dir")
                                     .secondary()
@@ -504,16 +510,34 @@ fn render_engine_card(
                                     .icon(Icon::new(IconName::FolderOpen))
                                     .label(rust_i18n::t!("settings.browse_btn").to_string())
                                     .on_click(move |_ev, window, cx| {
-                                        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                                            let path_str = folder.to_string_lossy().to_string();
-                                            browse_input.update(cx, |i, cx| {
-                                                i.set_value(path_str, window, cx);
-                                            });
-                                            browse_store.update(cx, |s, cx| {
-                                                s.draft_config.output_dir = folder;
-                                                cx.notify();
-                                            });
-                                        }
+                                        let window_handle = window.window_handle();
+                                        let input = browse_input.clone();
+                                        let store = browse_store.clone();
+                                        cx.spawn(async move |cx| {
+                                            let folder = cx
+                                                .background_executor()
+                                                .spawn(async {
+                                                    rfd::FileDialog::new().pick_folder()
+                                                })
+                                                .await;
+                                            if let Some(folder) = folder {
+                                                let path_str =
+                                                    folder.to_string_lossy().to_string();
+                                                let _ = window_handle.update(
+                                                    cx,
+                                                    |_root, window, cx| {
+                                                        input.update(cx, |i, cx| {
+                                                            i.set_value(path_str, window, cx);
+                                                        });
+                                                        store.update(cx, |s, cx| {
+                                                            s.draft_config.output_dir = folder;
+                                                            cx.notify();
+                                                        });
+                                                    },
+                                                );
+                                            }
+                                        })
+                                        .detach();
                                     }),
                             ),
                     ),
@@ -870,7 +894,10 @@ fn render_engine_embed_and_proxy_section(
                         .text_color(fg)
                         .child(rust_i18n::t!("settings.proxy_label").to_string()),
                 )
-                .child(Input::new(proxy_input).cleanable(true)),
+                .child(crate::ui::blur_on_click_out(
+                    proxy_input,
+                    Input::new(proxy_input).cleanable(true),
+                )),
         )
         .into_any_element()
 }
@@ -941,17 +968,25 @@ fn render_music_sources_card(
             // Zero-config info banner
             .child(
                 div()
+                    .w_full()
                     .p_3()
                     .rounded(px(10.0))
                     .bg(info.opacity(0.10))
                     .border_1()
                     .border_color(info.opacity(0.35))
                     .flex()
-                    .items_center()
+                    .items_start()
                     .gap_2()
-                    .child(Icon::new(AssetIcon::AudioLines).size(px(14.0)).text_color(info))
                     .child(
                         div()
+                            .flex_shrink_0()
+                            .mt(px(2.0))
+                            .child(Icon::new(AssetIcon::AudioLines).size(px(14.0)).text_color(info)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
                             .text_xs()
                             .text_color(fg)
                             .child(rust_i18n::t!("settings.sources_zero_config_note").to_string()),
@@ -1015,24 +1050,35 @@ fn render_music_sources_card(
                     .when(show_windows_dpapi_note, |d| {
                         d.child(fade_slide_in(
                             div()
+                                .w_full()
                                 .p_3()
                                 .rounded(px(10.0))
                                 .bg(warning.opacity(0.10))
                                 .border_1()
                                 .border_color(warning.opacity(0.35))
                                 .flex()
-                                .items_center()
+                                .items_start()
                                 .gap_2()
                                 .child(
-                                    Icon::new(IconName::TriangleAlert)
-                                        .size(px(14.0))
-                                        .text_color(warning),
+                                    div()
+                                        .flex_shrink_0()
+                                        .mt(px(2.0))
+                                        .child(
+                                            Icon::new(IconName::TriangleAlert)
+                                                .size(px(14.0))
+                                                .text_color(warning),
+                                        ),
                                 )
                                 .child(
-                                    div().text_xs().text_color(fg).child(
-                                        rust_i18n::t!("settings.cookies_windows_dpapi_note")
-                                            .to_string(),
-                                    ),
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(fg)
+                                        .child(
+                                            rust_i18n::t!("settings.cookies_windows_dpapi_note")
+                                                .to_string(),
+                                        ),
                                 ),
                             "settings-cookies-dpapi-note",
                             -8.0,
@@ -1072,11 +1118,10 @@ fn render_music_sources_card(
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .child(Input::new(cookies_file_input).cleanable(true)),
-                            )
+                            .child(div().flex_1().child(crate::ui::blur_on_click_out(
+                                cookies_file_input,
+                                Input::new(cookies_file_input).cleanable(true),
+                            )))
                             .child(
                                 Button::new("set-browse-cookies-file")
                                     .secondary()
@@ -1084,19 +1129,37 @@ fn render_music_sources_card(
                                     .icon(Icon::new(IconName::FolderOpen))
                                     .label(rust_i18n::t!("settings.browse_btn").to_string())
                                     .on_click(move |_ev, window, cx| {
-                                        if let Some(file) = rfd::FileDialog::new()
-                                            .add_filter("Cookies", &["txt"])
-                                            .pick_file()
-                                        {
-                                            let path_str = file.to_string_lossy().to_string();
-                                            browse_cookies_input.update(cx, |i, cx| {
-                                                i.set_value(path_str, window, cx);
-                                            });
-                                            browse_cookies_store.update(cx, |s, cx| {
-                                                s.draft_config.cookies_file_path = Some(file);
-                                                cx.notify();
-                                            });
-                                        }
+                                        let window_handle = window.window_handle();
+                                        let input = browse_cookies_input.clone();
+                                        let store = browse_cookies_store.clone();
+                                        cx.spawn(async move |cx| {
+                                            let file = cx
+                                                .background_executor()
+                                                .spawn(async {
+                                                    rfd::FileDialog::new()
+                                                        .add_filter("Cookies", &["txt"])
+                                                        .pick_file()
+                                                })
+                                                .await;
+                                            if let Some(file) = file {
+                                                let path_str =
+                                                    file.to_string_lossy().to_string();
+                                                let _ = window_handle.update(
+                                                    cx,
+                                                    |_root, window, cx| {
+                                                        input.update(cx, |i, cx| {
+                                                            i.set_value(path_str, window, cx);
+                                                        });
+                                                        store.update(cx, |s, cx| {
+                                                            s.draft_config.cookies_file_path =
+                                                                Some(file);
+                                                            cx.notify();
+                                                        });
+                                                    },
+                                                );
+                                            }
+                                        })
+                                        .detach();
                                     }),
                             ),
                     ),
@@ -1113,6 +1176,7 @@ fn render_music_sources_card(
 fn render_tools_card(
     store_entity: &Entity<AppStore>,
     tools: Vec<ToolStatus>,
+    checking_tools: bool,
     installing_tools: &HashSet<ExternalTool>,
     restart_required_tools: &HashSet<ExternalTool>,
     route_seq: u64,
@@ -1185,35 +1249,44 @@ fn render_tools_card(
                             .outline()
                             .small()
                             .icon(Icon::new(IconName::RefreshCw))
+                            .loading(checking_tools)
                             .label(rust_i18n::t!("settings.tool_recheck").to_string())
                             .on_click(move |_ev, _window, cx| {
-                                recheck_store
-                                    .read(cx)
-                                    .orchestrator
-                                    .send(EngineCommand::CheckTools);
+                                recheck_store.update(cx, |s, cx| s.recheck_tools(cx));
                             }),
                     ),
             )
             .when(show_windows_ffmpeg_note, |d| {
                 d.child(fade_slide_in(
                     div()
+                        .w_full()
                         .p_3()
                         .rounded(px(10.0))
                         .bg(info.opacity(0.10))
                         .border_1()
                         .border_color(info.opacity(0.4))
                         .flex()
-                        .items_center()
+                        .items_start()
                         .gap_2()
                         .child(
-                            Icon::new(IconName::RefreshCw)
-                                .size(px(14.0))
-                                .text_color(info),
+                            div()
+                                .flex_shrink_0()
+                                .mt(px(2.0))
+                                .child(
+                                    Icon::new(IconName::RefreshCw)
+                                        .size(px(14.0))
+                                        .text_color(info),
+                                ),
                         )
                         .child(
-                            div().text_xs().text_color(fg).child(
-                                rust_i18n::t!("settings.tool_winget_restart_note").to_string(),
-                            ),
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(fg)
+                                .child(
+                                    rust_i18n::t!("settings.tool_winget_restart_note").to_string(),
+                                ),
                         ),
                     "settings-winget-note",
                     -10.0,
@@ -1346,7 +1419,18 @@ fn render_tool_row(
                         .child(detail),
                 ),
         )
-        .child(
+        .child({
+            let is_up_to_date = is_installed && !st.update_available && !is_busy;
+            let label = if !is_installed {
+                rust_i18n::t!("settings.tool_install").to_string()
+            } else if st.update_available || is_busy {
+                match &st.latest_version {
+                    Some(ver) => format!("{} (v{ver})", rust_i18n::t!("settings.tool_update")),
+                    None => rust_i18n::t!("settings.tool_update").to_string(),
+                }
+            } else {
+                rust_i18n::t!("settings.tool_latest").to_string()
+            };
             Button::new(SharedString::from(format!(
                 "set-tool-{}",
                 tool.display_name()
@@ -1355,23 +1439,16 @@ fn render_tool_row(
             .outline()
             .small()
             .loading(is_busy)
-            .disabled(needs_restart)
-            .label(
-                if is_installed {
-                    rust_i18n::t!("settings.tool_update")
-                } else {
-                    rust_i18n::t!("settings.tool_install")
-                }
-                .to_string(),
-            )
+            .disabled(needs_restart || is_up_to_date)
+            .label(label)
             .on_click(move |_ev, window, cx| {
                 if SystemProvisioner::requires_sudo_password(tool) {
                     open_sudo_password_modal(install_store.clone(), tool, is_installed, window, cx);
                 } else {
                     install_store.update(cx, |s, cx| s.install_tool(tool, cx));
                 }
-            }),
-        )
+            })
+        })
         .into_any_element()
 }
 

@@ -301,7 +301,10 @@ pub fn render_batch_import(
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(div().flex_1().child(Input::new(playlist_input).cleanable(true)))
+                        .child(div().flex_1().child(crate::ui::blur_on_click_out(
+                            playlist_input,
+                            Input::new(playlist_input).cleanable(true),
+                        )))
                         .child(
                             Button::new("batch-inspect-btn")
                                 .primary()
@@ -608,7 +611,10 @@ pub fn render_batch_import(
                         .on_scroll(|_ev, _window, cx| {
                             cx.stop_propagation();
                         })
-                        .child(Textarea::new(bulk_textarea).h(px(140.0))),
+                        .child(crate::ui::blur_on_click_out(
+                            bulk_textarea,
+                            Textarea::new(bulk_textarea).h(px(140.0)),
+                        )),
                 )
                 .child(
                     div().flex().justify_end().child(

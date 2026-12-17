@@ -33,7 +33,7 @@ pub struct DownloadArtifact {
 #[derive(Debug, thiserror::Error)]
 pub enum DownloadError {
     #[error("Download cancelled by user")]
-    Cancelled,
+    Cancelled(Vec<PathBuf>),
     #[error("Required binary missing: {0}")]
     MissingTool(String),
     #[error("{0}")]
@@ -44,10 +44,16 @@ pub enum DownloadError {
 
 pub type ProgressCallback = Arc<dyn Fn(ProgressUpdate) + Send + Sync>;
 
-/// Trait for extracting metadata and expanding playlists from a media URL.
+/// Trait for extracting metadata, expanding playlists, and searching YouTube.
 #[async_trait]
 pub trait MediaExtractor: Send + Sync {
     async fn inspect_url(&self, url: &str, config: &AppConfig) -> Result<Vec<ResolvedTrack>>;
+    async fn search_youtube(
+        &self,
+        query: &str,
+        limit: usize,
+        config: &AppConfig,
+    ) -> Result<Vec<ResolvedTrack>>;
 }
 
 /// Trait for executing a media download (Audio or Video) with live progress & cancellation.
@@ -134,6 +140,46 @@ impl<P: DependencyProvisioner> YtDlpEngine<P> {
         } else {
             Some(PathBuf::from(raw))
         }
+    }
+
+    fn parse_tracked_path_line(line: &str, target_dir: &Path) -> Option<PathBuf> {
+        let trimmed = line.trim();
+        let raw = if let Some(r) = trimmed.strip_prefix("DOWNTONE_TARGET_PATH:") {
+            r.trim()
+        } else if let Some(r) = trimmed.strip_prefix("[download] Destination:") {
+            r.trim()
+        } else if let Some(rest) = trimmed.strip_prefix("[Merger] Merging formats into \"")
+            && let Some(r) = rest.strip_suffix('"')
+        {
+            r.trim()
+        } else {
+            return None;
+        };
+        if raw.is_empty() || raw == "NA" {
+            return None;
+        }
+        let path = PathBuf::from(raw);
+        if path.is_absolute() {
+            Some(path)
+        } else {
+            Some(target_dir.join(path))
+        }
+    }
+
+    /// Kill `yt-dlp` and its entire child process tree (critical on Windows where `yt-dlp.exe`
+    /// is a PyInstaller bootloader that spawns an inner worker + `ffmpeg.exe` holding `.part` locks).
+    async fn kill_child_tree(child: &mut tokio::process::Child) {
+        #[cfg(target_os = "windows")]
+        if let Some(pid) = child.id() {
+            let mut tk = Command::new("taskkill");
+            tk.args(["/F", "/T", "/PID", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            configure_background_command(&mut tk);
+            let _ = tk.status().await;
+        }
+        let _ = child.kill().await;
+        let _ = child.wait().await;
     }
 
     /// Resolve effective cookie source for `yt-dlp`, preferring an explicit `cookies.txt` file
@@ -315,6 +361,7 @@ impl<P: DependencyProvisioner> YtDlpEngine<P> {
         let mut stderr_lines = BufReader::new(stderr).lines();
 
         let mut final_path: Option<PathBuf> = None;
+        let mut tracked_paths: Vec<PathBuf> = Vec::new();
         let mut stderr_tail: Vec<String> = Vec::new();
         let mut stdout_done = false;
         let mut stderr_done = false;
@@ -325,9 +372,8 @@ impl<P: DependencyProvisioner> YtDlpEngine<P> {
             }
             tokio::select! {
                 _ = cancel.cancelled() => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    return Err(DownloadError::Cancelled);
+                    Self::kill_child_tree(&mut child).await;
+                    return Err(DownloadError::Cancelled(tracked_paths));
                 }
                 line = stdout_lines.next_line(), if !stdout_done => {
                     match line {
@@ -335,7 +381,16 @@ impl<P: DependencyProvisioner> YtDlpEngine<P> {
                             if let Some(update) = Self::parse_progress_line(item.id, &text) {
                                 on_progress(update);
                             } else if let Some(path) = Self::parse_final_path_line(&text) {
+                                if !tracked_paths.contains(&path) {
+                                    tracked_paths.push(path.clone());
+                                }
                                 final_path = Some(path);
+                            } else if let Some(path) =
+                                Self::parse_tracked_path_line(&text, target_dir)
+                            {
+                                if !tracked_paths.contains(&path) {
+                                    tracked_paths.push(path);
+                                }
                             } else if text.contains("[Merger]")
                                 || text.contains("[ExtractAudio]")
                                 || text.contains("[EmbedThumbnail]")
@@ -375,9 +430,8 @@ impl<P: DependencyProvisioner> YtDlpEngine<P> {
 
         let status = tokio::select! {
             _ = cancel.cancelled() => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(DownloadError::Cancelled);
+                Self::kill_child_tree(&mut child).await;
+                return Err(DownloadError::Cancelled(tracked_paths));
             }
             res = child.wait() => res.context("failed waiting for yt-dlp exit")?,
         };
@@ -562,6 +616,77 @@ impl<P: DependencyProvisioner + 'static> MediaExtractor for YtDlpEngine<P> {
             duration_secs: root.duration.map(|d| d.max(0.0) as u64),
             filesize_approx: root.filesize.or(root.filesize_approx),
         }])
+    }
+
+    async fn search_youtube(
+        &self,
+        query: &str,
+        limit: usize,
+        config: &AppConfig,
+    ) -> Result<Vec<ResolvedTrack>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let yt_dlp = self
+            .resolve_yt_dlp(config)
+            .map_err(|e| anyhow!(e.to_string()))?;
+
+        let limit = limit.clamp(1, 15);
+        let search_arg = format!("ytsearch{limit}:{trimmed}");
+        let cookies = Self::resolve_cookies(config);
+
+        let mut output =
+            Self::run_yt_dlp_json(&yt_dlp, &search_arg, config.proxy_url.as_deref(), cookies)
+                .await?;
+        if !output.status.success()
+            && matches!(cookies, YtDlpCookies::Browser(_))
+            && Self::is_browser_cookie_error(&String::from_utf8_lossy(&output.stderr))
+        {
+            output = Self::run_yt_dlp_json(
+                &yt_dlp,
+                &search_arg,
+                config.proxy_url.as_deref(),
+                YtDlpCookies::None,
+            )
+            .await?;
+        }
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(anyhow!(if stderr.is_empty() {
+                format!("YouTube search failed with exit code {:?}", output.status.code())
+            } else {
+                stderr
+            }));
+        }
+
+        let root: YtDlpJsonRoot = serde_json::from_slice(&output.stdout)
+            .context("failed to parse yt-dlp search JSON")?;
+        let mut tracks = Vec::new();
+        for entry in root.entries.unwrap_or_default().into_iter().flatten() {
+            let raw_url = entry
+                .webpage_url
+                .or(entry.url)
+                .or(entry.id)
+                .unwrap_or_default();
+            let Some(normalized_url) = self.normalizer.normalize(&raw_url) else {
+                continue;
+            };
+            let title = entry
+                .title
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| normalized_url.clone());
+            tracks.push(ResolvedTrack {
+                url: normalized_url,
+                title,
+                uploader: entry.channel.or(entry.uploader),
+                thumbnail: pick_thumbnail(entry.thumbnail, entry.thumbnails),
+                duration_secs: entry.duration.map(|d| d.max(0.0) as u64),
+                filesize_approx: entry.filesize.or(entry.filesize_approx),
+            });
+        }
+        Ok(tracks)
     }
 }
 

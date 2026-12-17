@@ -5,6 +5,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         progress::Progress,
     },
+    prelude::FluentBuilder,
     *,
 };
 
@@ -124,7 +125,7 @@ pub fn render_queue_table(
                 )
                 .child(
                     div()
-                        .w(px(250.0))
+                        .w(px(280.0))
                         .flex_shrink_0()
                         .child(rust_i18n::t!("dashboard.col_progress").to_string()),
                 )
@@ -204,8 +205,8 @@ pub fn render_queue_table(
                             QueueStatus::Failed => rust_i18n::t!("status.failed").to_string(),
                         };
 
-                        let metrics_line = if status == QueueStatus::Failed {
-                            error_msg.unwrap_or_else(|| status_text.clone())
+                        let (metrics_left, eta_badge) = if status == QueueStatus::Failed {
+                            (error_msg.unwrap_or_else(|| status_text.clone()), None)
                         } else if status == QueueStatus::Downloading {
                             let mut parts = vec![format!("{percent:.1}%")];
                             if let Some(total) = item.total_bytes {
@@ -220,12 +221,12 @@ pub fn render_queue_table(
                             {
                                 parts.push(speed.format_speed());
                             }
-                            if let Some(eta) = item.eta_secs {
-                                parts.push(format!("ETA {}", eta.format_duration()));
-                            }
-                            parts.join(" · ")
+                            let eta_text = item
+                                .eta_secs
+                                .map(|eta| format!("ETA {}", eta.format_duration()));
+                            (parts.join(" · "), eta_text)
                         } else {
-                            status_text.clone()
+                            (status_text.clone(), None)
                         };
 
                         let media_badge_inner = div()
@@ -345,10 +346,10 @@ pub fn render_queue_table(
                                                 .child(quality_label),
                                         ),
                                 )
-                                // Column 3: Spring-smoothed Progress Bar + Speed / ETA / Status
+                                // Column 3: Spring-smoothed Progress Bar + Mean Speed / Pinned ETA
                                 .child(
                                     div()
-                                        .w(px(250.0))
+                                        .w(px(280.0))
                                         .flex_shrink_0()
                                         .flex()
                                         .flex_col()
@@ -374,14 +375,35 @@ pub fn render_queue_table(
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .text_color(if status == QueueStatus::Failed {
-                                                    danger
-                                                } else {
-                                                    muted_fg
-                                                })
-                                                .truncate()
-                                                .child(metrics_line),
+                                                .w_full()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_xs()
+                                                        .text_color(if status == QueueStatus::Failed
+                                                        {
+                                                            danger
+                                                        } else {
+                                                            muted_fg
+                                                        })
+                                                        .truncate()
+                                                        .child(metrics_left),
+                                                )
+                                                .when_some(eta_badge, |d, eta| {
+                                                    d.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(muted_fg)
+                                                            .child(eta),
+                                                    )
+                                                }),
                                         ),
                                 )
                                 // Column 4: Row Actions (Play/Pause/Retry + Delete)

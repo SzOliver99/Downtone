@@ -1,13 +1,13 @@
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "linux")]
 use std::process::Stdio;
 #[cfg(target_os = "linux")]
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::core::config::AppConfig;
+use crate::core::updater::CURRENT_VERSION;
 
 /// Prevent flashing console windows when spawning background CLI tools (`yt-dlp`, `ffmpeg`,
 /// `winget`, `powershell`) from a Windows GUI (`windows_subsystem = "windows"`) process.
@@ -50,8 +50,6 @@ pub enum ExternalTool {
 }
 
 impl ExternalTool {
-    pub const ALL: &'static [ExternalTool] = &[ExternalTool::YtDlp, ExternalTool::Ffmpeg];
-
     pub fn display_name(&self) -> &'static str {
         match self {
             Self::YtDlp => "yt-dlp",
@@ -163,6 +161,8 @@ pub struct ToolStatus {
     pub installed: bool,
     pub path: Option<PathBuf>,
     pub version: Option<String>,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
     pub hint: Option<String>,
 }
 
@@ -172,11 +172,11 @@ pub trait DependencyProvisioner: Send + Sync {
     fn resolve_binary(&self, tool: ExternalTool, config: &AppConfig) -> Option<PathBuf>;
     async fn check_tool(&self, tool: ExternalTool, config: &AppConfig) -> ToolStatus;
     async fn check_all(&self, config: &AppConfig) -> Vec<ToolStatus> {
-        let mut results = Vec::with_capacity(ExternalTool::ALL.len());
-        for &tool in ExternalTool::ALL {
-            results.push(self.check_tool(tool, config).await);
-        }
-        results
+        let (yt, ff) = tokio::join!(
+            self.check_tool(ExternalTool::YtDlp, config),
+            self.check_tool(ExternalTool::Ffmpeg, config),
+        );
+        vec![yt, ff]
     }
     async fn install_or_update(
         &self,
@@ -581,12 +581,21 @@ impl DependencyProvisioner for SystemProvisioner {
 
     async fn check_tool(&self, tool: ExternalTool, config: &AppConfig) -> ToolStatus {
         if let Some(path) = self.resolve_binary(tool, config) {
-            let version = self.read_version(tool, &path).await;
+            let (version, latest_version) = tokio::join!(
+                self.read_version(tool, &path),
+                fetch_latest_stable_version(tool, config.proxy_url.as_deref()),
+            );
+            let update_available = match (version.as_deref(), latest_version.as_deref()) {
+                (Some(inst), Some(lat)) => is_newer_version(inst, lat),
+                _ => false,
+            };
             ToolStatus {
                 tool,
                 installed: true,
                 path: Some(path),
                 version,
+                latest_version,
+                update_available,
                 hint: None,
             }
         } else {
@@ -595,6 +604,8 @@ impl DependencyProvisioner for SystemProvisioner {
                 installed: false,
                 path: None,
                 version: None,
+                latest_version: None,
+                update_available: false,
                 hint: Some(Self::install_hint(tool)),
             }
         }
@@ -626,6 +637,106 @@ impl DependencyProvisioner for SystemProvisioner {
             }
         }
         Ok(self.check_tool(tool, config).await)
+    }
+}
+
+/// Extract leading dot-separated numeric version components (e.g. `2026.12.06` -> `[2026, 12, 6]`,
+/// `9.1-full_build-www.gyan.dev` -> `[9, 1]`, `n8.0.1` -> `[8, 0, 1]`).
+/// Returns `None` for nightly/git snapshot builds like `N-118234-g...` or `git-...`.
+fn parse_numeric_version(raw: &str) -> Option<Vec<u64>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("N-")
+        || trimmed.to_ascii_lowercase().starts_with("git-")
+    {
+        return None;
+    }
+    let stripped = trimmed
+        .trim_start_matches(['v', 'V', 'n', 'N'])
+        .split(['-', '+', ' '])
+        .next()?;
+    let mut parts = Vec::new();
+    for seg in stripped.split('.') {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            break;
+        }
+        parts.push(seg.parse::<u64>().ok()?);
+    }
+    if parts.len() >= 2 { Some(parts) } else { None }
+}
+
+/// Returns `true` when `latest` is strictly newer than `installed` by numeric version components.
+pub fn is_newer_version(installed: &str, latest: &str) -> bool {
+    let (Some(mut inst), Some(mut lat)) = (
+        parse_numeric_version(installed),
+        parse_numeric_version(latest),
+    ) else {
+        return false;
+    };
+    let len = inst.len().max(lat.len());
+    inst.resize(len, 0);
+    lat.resize(len, 0);
+    lat > inst
+}
+
+async fn curl_get_text(url: &str, accept: &str, proxy: Option<&str>) -> Option<String> {
+    let curl_bin = which::which("curl")
+        .or_else(|_| which::which("curl.exe"))
+        .ok()?;
+    let user_agent = format!("Downtone/{CURRENT_VERSION}");
+    let mut cmd = Command::new(curl_bin);
+    cmd.args([
+        "-fsSL",
+        "--connect-timeout",
+        "4",
+        "--max-time",
+        "6",
+        "-H",
+        &format!("Accept: {accept}"),
+        "-H",
+        &format!("User-Agent: {user_agent}"),
+    ]);
+    if let Some(p) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.args(["--proxy", p]);
+    }
+    cmd.arg(url).stdout(Stdio::piped()).stderr(Stdio::null());
+    configure_background_command(&mut cmd);
+    let out = cmd.output().await.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+async fn fetch_github_latest_tag(owner: &str, repo: &str, proxy: Option<&str>) -> Option<String> {
+    let url = format!("https://api.github.com/repos/{owner}/{repo}/releases/latest");
+    let raw = curl_get_text(&url, "application/vnd.github+json", proxy).await?;
+    let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    json.get("tag_name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().trim_start_matches(['v', 'V']).to_string())
+        .filter(|s| !s.is_empty())
+}
+
+async fn fetch_latest_stable_version(tool: ExternalTool, proxy: Option<&str>) -> Option<String> {
+    match tool {
+        ExternalTool::YtDlp => fetch_github_latest_tag("yt-dlp", "yt-dlp", proxy).await,
+        ExternalTool::Ffmpeg => {
+            if let Some(ver) = curl_get_text(
+                "https://www.gyan.dev/ffmpeg/builds/release-version",
+                "text/plain",
+                proxy,
+            )
+            .await
+                && parse_numeric_version(&ver).is_some()
+            {
+                return Some(ver);
+            }
+            fetch_github_latest_tag("GyanD", "codexffmpeg", proxy).await
+        }
     }
 }
 
@@ -708,5 +819,17 @@ mod tests {
         let hint = SystemProvisioner::install_hint(ExternalTool::Ffmpeg);
         assert!(hint.contains("winget install Gyan.FFmpeg"));
         assert!(hint.to_ascii_lowercase().contains("restart"));
+    }
+
+    #[test]
+    fn compares_tool_stable_versions_accurately() {
+        assert!(is_newer_version("2026.12.06", "2026.12.12"));
+        assert!(!is_newer_version("2026.12.12", "2026.12.12"));
+        assert!(!is_newer_version("2026.12.15", "2026.12.12"));
+
+        assert!(!is_newer_version("9.1-full_build-www.gyan.dev", "9.1"));
+        assert!(is_newer_version("8.0.1-full_build-www.gyan.dev", "9.1"));
+        assert!(is_newer_version("7.0.2", "7.1"));
+        assert!(!is_newer_version("N-118234-g1234567", "9.1"));
     }
 }

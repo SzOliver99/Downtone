@@ -336,7 +336,10 @@ pub fn open_new_download_modal(store_entity: Entity<AppStore>, window: &mut Wind
                                     .text_color(fg)
                                     .child(rust_i18n::t!("modal.url_label").to_string()),
                             )
-                            .child(Input::new(&url_input).cleanable(true))
+                            .child(crate::ui::blur_on_click_out(
+                                &url_input,
+                                Input::new(&url_input).cleanable(true),
+                            ))
                             .when_some(validation_error, |d, err| {
                                 d.child(fade_slide_in(
                                     div().text_xs().text_color(danger).child(err),

@@ -11,10 +11,10 @@ use crate::core::engine::{DownloadError, MediaDownloader, MediaExtractor};
 use crate::core::installer::{DependencyProvisioner, ExternalTool, ToolStatus};
 use crate::core::models::{
     DefaultUrlNormalizer, DownloadOptions, HistoryEntry, MediaUrlNormalizer, ProgressUpdate,
-    QueueItem, QueueStatus, ResolvedTrack, StorageStats,
+    QueueItem, QueueStatus, ResolvedTrack, SearchSource, StorageStats,
 };
 use crate::core::resolver::{
-    ExternalMusicResource, is_external_music_url, parse_external_music_url,
+    ExternalMusicResource, is_external_music_url, parse_external_music_url, search_music_catalog,
 };
 use crate::core::storage::{HistoryRepository, QueueRepository};
 use crate::core::updater::{
@@ -78,6 +78,12 @@ pub enum EngineCommand {
     InspectPlaylist {
         raw_url: String,
     },
+    /// Search YouTube or the Music catalog (or resolve a pasted URL) for the live header dropdown.
+    SearchOnline {
+        request_id: u64,
+        source: SearchSource,
+        query: String,
+    },
     StartItem(i64),
     PauseItem(i64),
     RemoveItem(i64),
@@ -122,6 +128,16 @@ pub enum EngineEvent {
     },
     PlaylistInspectFailed {
         source_url: String,
+        error: String,
+    },
+    OnlineSearchResults {
+        request_id: u64,
+        source: SearchSource,
+        query: String,
+        results: Vec<ResolvedTrack>,
+    },
+    OnlineSearchFailed {
+        request_id: u64,
         error: String,
     },
     ToolsChecked(Vec<ToolStatus>),
@@ -191,6 +207,8 @@ where
     config: Arc<RwLock<AppConfig>>,
     semaphore: Arc<RwLock<Arc<Semaphore>>>,
     active_tasks: Arc<Mutex<HashMap<i64, ActiveTaskControl>>>,
+    paused_partial_paths: Arc<Mutex<HashMap<i64, Vec<PathBuf>>>>,
+    queue_generation: Arc<std::sync::atomic::AtomicU64>,
     event_tx: async_channel::Sender<EngineEvent>,
     normalizer: DefaultUrlNormalizer,
 }
@@ -225,6 +243,8 @@ where
             config: Arc::new(RwLock::new(initial_config)),
             semaphore: Arc::new(RwLock::new(Arc::new(Semaphore::new(concurrency)))),
             active_tasks: Arc::new(Mutex::new(HashMap::new())),
+            paused_partial_paths: Arc::new(Mutex::new(HashMap::new())),
+            queue_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             event_tx,
             normalizer: DefaultUrlNormalizer,
         });
@@ -362,6 +382,56 @@ where
                     }
                 }
             }
+            EngineCommand::SearchOnline {
+                request_id,
+                source,
+                query,
+            } => {
+                let trimmed = query.trim().to_string();
+                if trimmed.is_empty() || !source.is_online() {
+                    self.emit(EngineEvent::OnlineSearchResults {
+                        request_id,
+                        source,
+                        query: trimmed,
+                        results: Vec::new(),
+                    })
+                    .await;
+                    return;
+                }
+                let cfg = self.config.read().await.clone();
+                // If user pasted a direct URL or Spotify URI into the search bar, resolve it directly
+                let res = if (trimmed.starts_with("http://")
+                    || trimmed.starts_with("https://")
+                    || trimmed.starts_with("spotify:"))
+                    && let Some(normalized) = self.normalizer.normalize(&trimmed)
+                {
+                    self.engine.inspect_url(&normalized, &cfg).await
+                } else {
+                    match source {
+                        SearchSource::YouTube => self.engine.search_youtube(&trimmed, 8, &cfg).await,
+                        SearchSource::Music => search_music_catalog(&trimmed, 8, &cfg).await,
+                        SearchSource::Local => Ok(Vec::new()),
+                    }
+                };
+                match res {
+                    Ok(results) => {
+                        self.emit(EngineEvent::OnlineSearchResults {
+                            request_id,
+                            source,
+                            query: trimmed,
+                            results,
+                        })
+                        .await;
+                    }
+                    Err(err) => {
+                        self.emit(EngineEvent::OnlineSearchFailed {
+                            request_id,
+                            error: err.to_string(),
+                        })
+                        .await;
+                    }
+                }
+            }
             EngineCommand::StartItem(id) => {
                 self.spawn_download_for_item_inner(id, true).await;
             }
@@ -398,17 +468,58 @@ where
                 }
             }
             EngineCommand::ClearQueue { include_active } => {
-                if include_active {
+                let clear_gen = self
+                    .queue_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                {
                     let tasks = self.active_tasks.lock().await;
                     for ctrl in tasks.values() {
-                        ctrl.pause_requested
-                            .store(false, std::sync::atomic::Ordering::SeqCst);
-                        ctrl.cancel.cancel();
+                        // Always cancel queued tasks waiting on the semaphore because
+                        // clear_queue(false) deletes all non-active rows from SQLite.
+                        // When include_active is true, also cancel actively running downloads.
+                        if include_active || !ctrl.running {
+                            ctrl.pause_requested
+                                .store(false, std::sync::atomic::Ordering::SeqCst);
+                            ctrl.cancel.cancel();
+                        }
                     }
+                }
+                let paused_paths: Vec<PathBuf> = {
+                    let mut map = self.paused_partial_paths.lock().await;
+                    map.drain().flat_map(|(_, v)| v).collect()
+                };
+                if !paused_paths.is_empty() {
+                    cleanup_cancelled_files(&paused_paths).await;
                 }
                 let _ = self.queue_repo.clear_queue(include_active).await;
                 self.emit_queue_snapshot().await;
                 self.emit_speed_snapshot().await;
+
+                if include_active {
+                    let this = Arc::clone(&self);
+                    tokio::spawn(async move {
+                        // Wait briefly for killed yt-dlp/ffmpeg processes to exit and release Windows file locks
+                        for _ in 0..10 {
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            if this.active_tasks.lock().await.is_empty() {
+                                break;
+                            }
+                        }
+                        if this
+                            .queue_generation
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                            != clear_gen
+                            || !this.active_tasks.lock().await.is_empty()
+                        {
+                            return;
+                        }
+                        let dir = this.config.read().await.output_dir.clone();
+                        cleanup_unfinished_files_in_dir(&dir).await;
+                        let stats = compute_storage_stats(&dir).await;
+                        this.emit(EngineEvent::StorageUpdated(stats)).await;
+                    });
+                }
             }
             EngineCommand::DeleteHistoryItem(id) => {
                 let _ = self.history_repo.delete_history_item(id).await;
@@ -506,6 +617,10 @@ where
             return;
         };
 
+        let enqueue_gen = self
+            .queue_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+
         // Auto-expand playlists, Spotify/Apple Music/Deezer albums & playlists, and Spotify short links
         let should_expand = url.contains("list=")
             || url.contains("/playlist")
@@ -517,6 +632,13 @@ where
             let cfg = self.config.read().await.clone();
             match self.engine.inspect_url(&url, &cfg).await {
                 Ok(tracks) if !tracks.is_empty() => {
+                    if self
+                        .queue_generation
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        != enqueue_gen
+                    {
+                        return;
+                    }
                     self.handle_enqueue_tracks(
                         tracks,
                         options,
@@ -557,10 +679,20 @@ where
         start_immediately: bool,
         force_redownload: bool,
     ) {
+        let enqueue_gen = self
+            .queue_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
         let mut added: Vec<(i64, bool)> = Vec::new();
         let mut skipped = 0usize;
 
         for track in tracks {
+            if self
+                .queue_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
+                != enqueue_gen
+            {
+                return;
+            }
             if !force_redownload {
                 if self
                     .history_repo
@@ -629,6 +761,13 @@ where
 
         // Batch-spawn workers without flooding 400 intermediate QueueUpdated snapshots
         for (id, needs_metadata) in added {
+            if self
+                .queue_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
+                != enqueue_gen
+            {
+                break;
+            }
             if start_immediately {
                 Arc::clone(&self)
                     .spawn_download_for_item_inner(id, false)
@@ -714,12 +853,27 @@ where
             let sem = this.semaphore.read().await.clone();
             let _permit = tokio::select! {
                 _ = cancel.cancelled() => {
-                    this.finish_cancelled(id, &pause_requested).await;
+                    this.finish_cancelled(id, &pause_requested, Vec::new()).await;
                     return;
                 }
                 permit = sem.acquire_owned() => match permit {
                     Ok(p) => p,
                     Err(_) => return,
+                }
+            };
+
+            if cancel.is_cancelled() {
+                this.finish_cancelled(id, &pause_requested, Vec::new()).await;
+                return;
+            }
+
+            // Re-verify the queue row still exists before starting work (guards against ClearQueue / RemoveItem)
+            let mut current_item = match this.queue_repo.get_item(id).await {
+                Ok(Some(fresh)) => fresh,
+                _ => {
+                    this.active_tasks.lock().await.remove(&id);
+                    this.emit_speed_snapshot().await;
+                    return;
                 }
             };
 
@@ -734,7 +888,6 @@ where
             let cfg = this.config.read().await.clone();
 
             // 1. Hydrate metadata if missing
-            let mut current_item = item;
             if current_item.title.trim().is_empty() || current_item.title == current_item.url {
                 let _ = this
                     .queue_repo
@@ -742,7 +895,14 @@ where
                     .await;
                 this.emit_queue_snapshot().await;
 
-                match this.engine.inspect_url(&current_item.url, &cfg).await {
+                let inspect_res = tokio::select! {
+                    _ = cancel.cancelled() => {
+                        this.finish_cancelled(id, &pause_requested, Vec::new()).await;
+                        return;
+                    }
+                    res = this.engine.inspect_url(&current_item.url, &cfg) => res,
+                };
+                match inspect_res {
                     Ok(tracks) => {
                         if let Some(meta) = tracks.into_iter().next() {
                             let _ = this
@@ -785,7 +945,7 @@ where
             }
 
             if cancel.is_cancelled() {
-                this.finish_cancelled(id, &pause_requested).await;
+                this.finish_cancelled(id, &pause_requested, Vec::new()).await;
                 return;
             }
 
@@ -851,6 +1011,7 @@ where
             {
                 Ok(artifact) => {
                     this.active_tasks.lock().await.remove(&id);
+                    this.paused_partial_paths.lock().await.remove(&id);
                     let _ = this
                         .queue_repo
                         .update_output_info(id, &artifact.output_path, artifact.file_size_bytes)
@@ -896,8 +1057,9 @@ where
                     })
                     .await;
                 }
-                Err(DownloadError::Cancelled) => {
-                    this.finish_cancelled(id, &pause_requested).await;
+                Err(DownloadError::Cancelled(partial_paths)) => {
+                    this.finish_cancelled(id, &pause_requested, partial_paths)
+                        .await;
                 }
                 Err(err) => {
                     this.active_tasks.lock().await.remove(&id);
@@ -918,13 +1080,47 @@ where
         });
     }
 
-    async fn finish_cancelled(&self, id: i64, pause_requested: &std::sync::atomic::AtomicBool) {
+    async fn finish_cancelled(
+        &self,
+        id: i64,
+        pause_requested: &std::sync::atomic::AtomicBool,
+        partial_paths: Vec<PathBuf>,
+    ) {
         self.active_tasks.lock().await.remove(&id);
         if pause_requested.load(std::sync::atomic::Ordering::SeqCst) {
+            if !partial_paths.is_empty() {
+                let mut map = self.paused_partial_paths.lock().await;
+                let entry = map.entry(id).or_default();
+                for p in partial_paths {
+                    if !entry.contains(&p) {
+                        entry.push(p);
+                    }
+                }
+            }
             let _ = self
                 .queue_repo
                 .update_status(id, QueueStatus::Paused, None)
                 .await;
+        } else {
+            let mut to_delete = self
+                .paused_partial_paths
+                .lock()
+                .await
+                .remove(&id)
+                .unwrap_or_default();
+            for p in partial_paths {
+                if !to_delete.contains(&p) {
+                    to_delete.push(p);
+                }
+            }
+            if !to_delete.is_empty() {
+                // Brief pause so Windows releases file handles after child process termination
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                cleanup_cancelled_files(&to_delete).await;
+                let dir = self.config.read().await.output_dir.clone();
+                let stats = compute_storage_stats(&dir).await;
+                self.emit(EngineEvent::StorageUpdated(stats)).await;
+            }
         }
         self.emit_queue_snapshot().await;
         self.emit_speed_snapshot().await;
@@ -951,11 +1147,230 @@ where
             ctrl.pause_requested
                 .store(false, std::sync::atomic::Ordering::SeqCst);
             ctrl.cancel.cancel();
+        } else if let Some(paused_paths) = self.paused_partial_paths.lock().await.remove(&id) {
+            cleanup_cancelled_files(&paused_paths).await;
+            let dir = self.config.read().await.output_dir.clone();
+            let stats = compute_storage_stats(&dir).await;
+            self.emit(EngineEvent::StorageUpdated(stats)).await;
         }
         let _ = self.queue_repo.delete_item(id).await;
         self.emit_queue_snapshot().await;
         self.emit_speed_snapshot().await;
     }
+}
+
+/// Remove partial/temporary files left behind by a cancelled (non-paused) `yt-dlp` download.
+pub async fn cleanup_cancelled_files(tracked_paths: &[PathBuf]) {
+    let paths = tracked_paths.to_vec();
+    let _ = tokio::task::spawn_blocking(move || cleanup_cancelled_files_sync(&paths)).await;
+}
+
+fn remove_file_with_retry(path: &Path) {
+    for attempt in 0..10 {
+        match std::fs::remove_file(path) {
+            Ok(()) => return,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) if attempt < 9 => std::thread::sleep(Duration::from_millis(150)),
+            Err(_) => return,
+        }
+    }
+}
+
+fn cleanup_cancelled_files_sync(tracked_paths: &[PathBuf]) {
+    for path in tracked_paths {
+        remove_file_with_retry(path);
+
+        let Some(parent) = path.parent() else {
+            continue;
+        };
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(file_name);
+        // Strip yt-dlp stream format suffix like `.f251` or `.f137` to catch sibling stream parts
+        let base_stem = strip_yt_dlp_format_suffix(stem);
+
+        let Ok(entries) = std::fs::read_dir(parent) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let candidate = entry.path();
+            let Some(name) = candidate.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let is_direct_sidecar = name.starts_with(file_name)
+                && (name.ends_with(".part")
+                    || name.ends_with(".ytdl")
+                    || name.contains(".part-Frag"));
+            let is_temp_sibling = name.starts_with(base_stem)
+                && name.len() > base_stem.len()
+                && name.as_bytes()[base_stem.len()] == b'.'
+                && (name.ends_with(".part")
+                    || name.ends_with(".ytdl")
+                    || name.contains(".part-Frag")
+                    || name.contains(".temp.")
+                    || is_yt_dlp_stream_intermediate(name, base_stem)
+                    || is_yt_dlp_sidecar(name)
+                    || is_cancelled_media_output(name, base_stem));
+            if is_direct_sidecar || is_temp_sibling {
+                remove_file_with_retry(&candidate);
+            }
+        }
+    }
+}
+
+fn is_yt_dlp_stream_intermediate(file_name: &str, base_stem: &str) -> bool {
+    let Some(rest) = file_name.strip_prefix(base_stem) else {
+        return false;
+    };
+    // Matches `<base_stem>.f137.mp4`, `<base_stem>.f251.webm`, etc.
+    if let Some(after_f) = rest.strip_prefix(".f")
+        && let Some((fmt_id, _ext)) = after_f.split_once('.')
+    {
+        return !fmt_id.is_empty() && fmt_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    }
+    false
+}
+
+fn strip_yt_dlp_format_suffix(stem: &str) -> &str {
+    if let Some((prefix, suffix)) = stem.rsplit_once(".f")
+        && !prefix.is_empty()
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return prefix;
+    }
+    stem
+}
+
+/// Recursively removes unfinished `yt-dlp` download artifacts (`.part`, `.part-Frag*`,
+/// `.ytdl`, `.temp.*`, and intermediate `.f<id>.*` streams) from the download directory.
+pub async fn cleanup_unfinished_files_in_dir(root: &Path) {
+    let root = root.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || cleanup_unfinished_files_in_dir_sync(&root)).await;
+}
+
+fn is_cancelled_media_output(file_name: &str, base_stem: &str) -> bool {
+    let Some(ext) = file_name
+        .strip_prefix(base_stem)
+        .and_then(|rest| rest.strip_prefix('.'))
+    else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp3" | "m4a" | "flac" | "opus" | "wav" | "ogg" | "aac" | "mp4" | "mkv" | "webm" | "mov"
+    )
+}
+
+fn is_yt_dlp_sidecar(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    lower.ends_with(".webp")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".png")
+        || lower.ends_with(".vtt")
+        || lower.ends_with(".srt")
+        || lower.ends_with(".ass")
+        || lower.ends_with(".lrc")
+        || lower.ends_with(".info.json")
+        || lower.ends_with(".live_chat.json")
+        || lower.ends_with(".description")
+}
+
+fn cleanup_unfinished_files_in_dir_sync(root: &Path) {
+    if !root.exists() {
+        return;
+    }
+    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut files: Vec<(PathBuf, String)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file()
+                && let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned)
+            {
+                files.push((path, name));
+            }
+        }
+
+        let mut deleted_stems: Vec<String> = Vec::new();
+        for (path, name) in &files {
+            if is_unfinished_download_artifact(name) {
+                if let Some(stem) = extract_artifact_base_stem(name) {
+                    deleted_stems.push(stem);
+                }
+                remove_file_with_retry(path);
+            }
+        }
+
+        if !deleted_stems.is_empty() {
+            for (path, name) in &files {
+                if !is_yt_dlp_sidecar(name) {
+                    continue;
+                }
+                if deleted_stems.iter().any(|stem| {
+                    name.starts_with(stem.as_str())
+                        && name.len() > stem.len()
+                        && name.as_bytes()[stem.len()] == b'.'
+                }) {
+                    remove_file_with_retry(path);
+                }
+            }
+        }
+    }
+}
+
+fn extract_artifact_base_stem(file_name: &str) -> Option<String> {
+    let stripped = file_name
+        .strip_suffix(".part")
+        .or_else(|| file_name.strip_suffix(".ytdl"))
+        .or_else(|| file_name.split_once(".part-Frag").map(|(p, _)| p))
+        .unwrap_or(file_name);
+    let stem = Path::new(stripped).file_stem().and_then(|s| s.to_str())?;
+    let stem = stem.strip_suffix(".temp").unwrap_or(stem);
+    let stem = strip_yt_dlp_format_suffix(stem);
+    (!stem.is_empty()).then(|| stem.to_string())
+}
+
+fn is_unfinished_download_artifact(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    if lower.ends_with(".part")
+        || lower.ends_with(".ytdl")
+        || lower.contains(".part-frag")
+        || lower.contains(".temp.")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".vtt")
+        || lower.ends_with(".info.json")
+        || lower.ends_with(".live_chat.json")
+    {
+        return true;
+    }
+    // Match yt-dlp unmerged stream intermediates like `Title.f137.mp4` or `Title.f251.webm`
+    if let Some((stem, ext)) = file_name.rsplit_once('.')
+        && !ext.is_empty()
+        && let Some((prefix, fmt_id)) = stem.rsplit_once(".f")
+        && !prefix.is_empty()
+        && !fmt_id.is_empty()
+        && fmt_id.as_bytes()[0].is_ascii_digit()
+        && fmt_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return true;
+    }
+    false
 }
 
 /// Recursively computes local storage usage across the configured download directory.
@@ -997,4 +1412,114 @@ fn scan_dir_stats(root: &Path) -> StorageStats {
         }
     }
     stats
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleans_up_cancelled_partial_files_without_touching_unrelated_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "downtone-cancel-cleanup-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let target = dir.join("My Song.f251.webm");
+        let half_mp3 = dir.join("My Song.mp3");
+        let thumb_webp = dir.join("My Song.webp");
+        let part = dir.join("My Song.f251.webm.part");
+        let frag = dir.join("My Song.f251.webm.part-Frag3");
+        let video_part = dir.join("My Song.f137.mp4.part");
+        let ytdl = dir.join("My Song.f251.webm.ytdl");
+        let unrelated = dir.join("Other Song.mp3");
+
+        for f in [
+            &target,
+            &half_mp3,
+            &thumb_webp,
+            &part,
+            &frag,
+            &video_part,
+            &ytdl,
+            &unrelated,
+        ] {
+            std::fs::write(f, b"data").expect("write test file");
+        }
+
+        cleanup_cancelled_files_sync(std::slice::from_ref(&target));
+
+        assert!(!target.exists());
+        assert!(!half_mp3.exists());
+        assert!(!thumb_webp.exists());
+        assert!(!part.exists());
+        assert!(!frag.exists());
+        assert!(!video_part.exists());
+        assert!(!ytdl.exists());
+        assert!(unrelated.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweeps_unfinished_download_artifacts_recursively() {
+        let dir = std::env::temp_dir().join(format!(
+            "downtone-sweep-unfinished-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let audio_dir = dir.join("Audio");
+        let video_dir = dir.join("Video");
+        std::fs::create_dir_all(&audio_dir).expect("create audio dir");
+        std::fs::create_dir_all(&video_dir).expect("create video dir");
+
+        let finished_mp3 = audio_dir.join("Finished Track.mp3");
+        let finished_mp4 = video_dir.join("Finished Video.mp4");
+        let user_photo = video_dir.join("My Screenshot.jpg");
+        let part = video_dir.join("Half Done.mp4.part");
+        let part_thumb = video_dir.join("Half Done.jpg");
+        let frag = video_dir.join("Half Done.f137.mp4.part-Frag12");
+        let ytdl = audio_dir.join("Half Done.webm.ytdl");
+        let webp = audio_dir.join("Orphan Thumb.webp");
+        let vtt = video_dir.join("Half Done.en.vtt");
+        let temp = video_dir.join("Muxing.temp.mp4");
+        let stream_v = video_dir.join("Unmerged.f137.mp4");
+        let stream_a = video_dir.join("Unmerged.f251.webm");
+
+        for f in [
+            &finished_mp3,
+            &finished_mp4,
+            &user_photo,
+            &part,
+            &part_thumb,
+            &frag,
+            &ytdl,
+            &webp,
+            &vtt,
+            &temp,
+            &stream_v,
+            &stream_a,
+        ] {
+            std::fs::write(f, b"data").expect("write test file");
+        }
+
+        cleanup_unfinished_files_in_dir_sync(&dir);
+
+        assert!(finished_mp3.exists());
+        assert!(finished_mp4.exists());
+        assert!(user_photo.exists());
+        assert!(!part.exists());
+        assert!(!part_thumb.exists());
+        assert!(!frag.exists());
+        assert!(!ytdl.exists());
+        assert!(!webp.exists());
+        assert!(!vtt.exists());
+        assert!(!temp.exists());
+        assert!(!stream_v.exists());
+        assert!(!stream_a.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

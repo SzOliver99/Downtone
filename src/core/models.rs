@@ -391,6 +391,8 @@ impl YtDlpArgsBuilder for DownloadOptions {
             "--progress-template".to_string(),
             "download:DOWNTONE_PROGRESS|%(progress._percent_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s".to_string(),
             "--print".to_string(),
+            "before_dl:DOWNTONE_TARGET_PATH:%(filepath)s".to_string(),
+            "--print".to_string(),
             "after_move:DOWNTONE_FINAL_PATH:%(filepath)s".to_string(),
             "--continue".to_string(),
             "--socket-timeout".to_string(),
@@ -599,6 +601,29 @@ impl QueueItem {
         } else {
             &self.title
         }
+    }
+}
+
+/// Search target selected in the top header search bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SearchSource {
+    #[default]
+    Local,
+    YouTube,
+    Music,
+}
+
+impl SearchSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::YouTube => "youtube",
+            Self::Music => "music",
+        }
+    }
+
+    pub fn is_online(&self) -> bool {
+        matches!(self, Self::YouTube | Self::Music)
     }
 }
 

@@ -801,6 +801,143 @@ fn parse_deezer_track(
     })
 }
 
+/// Search the official music catalog (Deezer open API with iTunes Search fallback — zero API key).
+pub async fn search_music_catalog(
+    query: &str,
+    limit: usize,
+    config: &AppConfig,
+) -> Result<Vec<ResolvedTrack>> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let limit = limit.clamp(1, 20);
+    let proxy = config.proxy_url.as_deref();
+
+    match search_deezer_tracks(trimmed, limit, proxy).await {
+        Ok(tracks) if !tracks.is_empty() => Ok(tracks),
+        deezer_res => match search_itunes_tracks(trimmed, limit, proxy).await {
+            Ok(tracks) if !tracks.is_empty() => Ok(tracks),
+            itunes_res => match (deezer_res, itunes_res) {
+                (Ok(v), _) | (_, Ok(v)) => Ok(v),
+                (Err(e), _) => Err(e),
+            },
+        },
+    }
+}
+
+async fn search_deezer_tracks(
+    query: &str,
+    limit: usize,
+    proxy: Option<&str>,
+) -> Result<Vec<ResolvedTrack>> {
+    let mut url = Url::parse("https://api.deezer.com/search")?;
+    url.query_pairs_mut()
+        .append_pair("q", query)
+        .append_pair("limit", &limit.to_string());
+    let resp = http_request(
+        "GET",
+        url.as_str(),
+        &[("Accept", "application/json")],
+        None,
+        proxy,
+    )
+    .await?;
+    if resp.status >= 400 {
+        return Err(anyhow!("Deezer search returned HTTP {}", resp.status));
+    }
+    parse_deezer_search_json(&resp.body)
+}
+
+pub fn parse_deezer_search_json(raw: &str) -> Result<Vec<ResolvedTrack>> {
+    let root: serde_json::Value =
+        serde_json::from_str(raw).context("failed to parse Deezer search JSON")?;
+    if let Some(err_msg) = root.pointer("/error/message").and_then(|v| v.as_str()) {
+        return Err(anyhow!("Deezer search error: {err_msg}"));
+    }
+    let items = root
+        .get("data")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    Ok(items
+        .iter()
+        .filter_map(|item| parse_deezer_track(item, None))
+        .collect())
+}
+
+async fn search_itunes_tracks(
+    query: &str,
+    limit: usize,
+    proxy: Option<&str>,
+) -> Result<Vec<ResolvedTrack>> {
+    let mut url = Url::parse("https://itunes.apple.com/search")?;
+    url.query_pairs_mut()
+        .append_pair("term", query)
+        .append_pair("media", "music")
+        .append_pair("entity", "song")
+        .append_pair("limit", &limit.to_string());
+    let resp = http_request(
+        "GET",
+        url.as_str(),
+        &[("Accept", "application/json")],
+        None,
+        proxy,
+    )
+    .await?;
+    if resp.status >= 400 {
+        return Err(anyhow!("iTunes search returned HTTP {}", resp.status));
+    }
+    parse_itunes_search_json(&resp.body)
+}
+
+pub fn parse_itunes_search_json(raw: &str) -> Result<Vec<ResolvedTrack>> {
+    let root: serde_json::Value =
+        serde_json::from_str(raw).context("failed to parse iTunes search JSON")?;
+    let items = root
+        .get("results")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut tracks = Vec::new();
+    for item in items {
+        let Some(title) = item
+            .get("trackName")
+            .and_then(|v| v.as_str())
+            .map(normalize_spaces)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(track_id) = item.get("trackId").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let uploader = item
+            .get("artistName")
+            .and_then(|v| v.as_str())
+            .map(normalize_spaces)
+            .filter(|s| !s.is_empty());
+        let thumbnail = item
+            .get("artworkUrl100")
+            .and_then(|v| v.as_str())
+            .map(|s| s.replace("100x100bb", "600x600bb"));
+        let duration_secs = item
+            .get("trackTimeMillis")
+            .and_then(|v| v.as_u64())
+            .filter(|ms| *ms > 0)
+            .map(|ms| ms / 1000);
+        tracks.push(ResolvedTrack {
+            url: format!("https://music.apple.com/song/{track_id}"),
+            title,
+            uploader,
+            thumbnail,
+            duration_secs,
+            filesize_approx: None,
+        });
+    }
+    Ok(tracks)
+}
+
 // ============================================================================
 // Secure Curl HTTP Helpers
 // ============================================================================
@@ -1072,5 +1209,23 @@ mod tests {
             sanitize_track_filename(Some("AC/DC"), "Back: In *Black*?"),
             "AC DC - Back In Black"
         );
+    }
+
+    #[test]
+    fn parses_deezer_and_itunes_search_payloads() {
+        let deezer_json = r#"{"data":[{"id":4420483701,"title":"Mennyország","duration":151,"artist":{"name":"Lil Frakk"},"album":{"cover_big":"https://img.example/dz.jpg"}}]}"#;
+        let dz = parse_deezer_search_json(deezer_json).expect("deezer parse");
+        assert_eq!(dz.len(), 1);
+        assert_eq!(dz[0].url, "https://www.deezer.com/track/4420483701");
+        assert_eq!(dz[0].title, "Mennyország");
+        assert_eq!(dz[0].uploader.as_deref(), Some("Lil Frakk"));
+        assert_eq!(dz[0].duration_secs, Some(151));
+
+        let itunes_json = r#"{"results":[{"trackId":1559523359,"trackName":"Never Gonna Give You Up","artistName":"Rick Astley","trackTimeMillis":213573,"artworkUrl100":"https://img.example/100x100bb.jpg"}]}"#;
+        let it = parse_itunes_search_json(itunes_json).expect("itunes parse");
+        assert_eq!(it.len(), 1);
+        assert_eq!(it[0].url, "https://music.apple.com/song/1559523359");
+        assert_eq!(it[0].uploader.as_deref(), Some("Rick Astley"));
+        assert_eq!(it[0].duration_secs, Some(213));
     }
 }
