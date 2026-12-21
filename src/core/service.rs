@@ -106,6 +106,61 @@ pub enum EngineCommand {
     InstallAppUpdate(UpdateInfo),
 }
 
+/// High-level phase of a background playlist/batch loading operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadingPhase {
+    /// Fetching/expanding playlist or external music metadata (`yt-dlp --flat-playlist`, Spotify, etc.).
+    FetchingPlaylist,
+    /// Inserting resolved tracks into the download queue (with live `processed / total` progress).
+    QueuingTracks { processed: usize, total: usize },
+}
+
+/// Snapshot of active background playlist/queue loading jobs shown in the top-right status pill.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueueLoadingState {
+    pub active_jobs: usize,
+    pub phase: Option<LoadingPhase>,
+}
+
+impl QueueLoadingState {
+    pub fn is_loading(&self) -> bool {
+        self.active_jobs > 0 && self.phase.is_some()
+    }
+}
+
+fn summarize_loading_jobs(jobs: &HashMap<u64, LoadingPhase>) -> QueueLoadingState {
+    if jobs.is_empty() {
+        return QueueLoadingState::default();
+    }
+
+    let mut processed = 0usize;
+    let mut total = 0usize;
+    let mut has_queuing = false;
+
+    for phase in jobs.values() {
+        if let LoadingPhase::QueuingTracks {
+            processed: p,
+            total: t,
+        } = phase
+        {
+            has_queuing = true;
+            processed = processed.saturating_add(*p);
+            total = total.saturating_add(*t);
+        }
+    }
+
+    let phase = if has_queuing {
+        Some(LoadingPhase::QueuingTracks { processed, total })
+    } else {
+        Some(LoadingPhase::FetchingPlaylist)
+    };
+
+    QueueLoadingState {
+        active_jobs: jobs.len(),
+        phase,
+    }
+}
+
 /// Events emitted by the background orchestrator to the GPUI UI layer.
 #[derive(Debug, Clone)]
 pub enum EngineEvent {
@@ -122,6 +177,7 @@ pub enum EngineEvent {
         active_count: usize,
         total_speed_bps: f64,
     },
+    LoadingStateChanged(QueueLoadingState),
     PlaylistInspected {
         source_url: String,
         tracks: Vec<ResolvedTrack>,
@@ -209,6 +265,8 @@ where
     active_tasks: Arc<Mutex<HashMap<i64, ActiveTaskControl>>>,
     paused_partial_paths: Arc<Mutex<HashMap<i64, Vec<PathBuf>>>>,
     queue_generation: Arc<std::sync::atomic::AtomicU64>,
+    loading_jobs: Arc<Mutex<HashMap<u64, LoadingPhase>>>,
+    next_loading_job_id: Arc<std::sync::atomic::AtomicU64>,
     event_tx: async_channel::Sender<EngineEvent>,
     normalizer: DefaultUrlNormalizer,
 }
@@ -245,6 +303,8 @@ where
             active_tasks: Arc::new(Mutex::new(HashMap::new())),
             paused_partial_paths: Arc::new(Mutex::new(HashMap::new())),
             queue_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            loading_jobs: Arc::new(Mutex::new(HashMap::new())),
+            next_loading_job_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             event_tx,
             normalizer: DefaultUrlNormalizer,
         });
@@ -289,6 +349,39 @@ where
         .await;
     }
 
+    async fn begin_loading_job(&self, phase: LoadingPhase) -> u64 {
+        let id = self
+            .next_loading_job_id
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let snapshot = {
+            let mut jobs = self.loading_jobs.lock().await;
+            jobs.insert(id, phase);
+            summarize_loading_jobs(&jobs)
+        };
+        self.emit(EngineEvent::LoadingStateChanged(snapshot)).await;
+        id
+    }
+
+    async fn update_loading_job(&self, id: u64, phase: LoadingPhase) {
+        let snapshot = {
+            let mut jobs = self.loading_jobs.lock().await;
+            if let Some(entry) = jobs.get_mut(&id) {
+                *entry = phase;
+            }
+            summarize_loading_jobs(&jobs)
+        };
+        self.emit(EngineEvent::LoadingStateChanged(snapshot)).await;
+    }
+
+    async fn end_loading_job(&self, id: u64) {
+        let snapshot = {
+            let mut jobs = self.loading_jobs.lock().await;
+            jobs.remove(&id);
+            summarize_loading_jobs(&jobs)
+        };
+        self.emit(EngineEvent::LoadingStateChanged(snapshot)).await;
+    }
+
     async fn handle_command(self: Arc<Self>, cmd: EngineCommand) {
         match cmd {
             EngineCommand::Bootstrap => {
@@ -324,7 +417,7 @@ where
                 options,
                 start_immediately,
             } => {
-                self.handle_enqueue_tracks(tracks, options, start_immediately, false)
+                self.handle_enqueue_tracks(tracks, options, start_immediately, false, None)
                     .await;
             }
             EngineCommand::EnqueueBulkUrls {
@@ -352,7 +445,7 @@ where
                         filesize_approx: None,
                     })
                     .collect();
-                self.handle_enqueue_tracks(tracks, options, start_immediately, false)
+                self.handle_enqueue_tracks(tracks, options, start_immediately, false, None)
                     .await;
             }
             EngineCommand::InspectPlaylist { raw_url } => {
@@ -364,8 +457,11 @@ where
                     .await;
                     return;
                 };
+                let job_id = self.begin_loading_job(LoadingPhase::FetchingPlaylist).await;
                 let cfg = self.config.read().await.clone();
-                match self.engine.inspect_url(&url, &cfg).await {
+                let inspect_res = self.engine.inspect_url(&url, &cfg).await;
+                self.end_loading_job(job_id).await;
+                match inspect_res {
                     Ok(tracks) => {
                         self.emit(EngineEvent::PlaylistInspected {
                             source_url: url,
@@ -408,7 +504,9 @@ where
                     self.engine.inspect_url(&normalized, &cfg).await
                 } else {
                     match source {
-                        SearchSource::YouTube => self.engine.search_youtube(&trimmed, 8, &cfg).await,
+                        SearchSource::YouTube => {
+                            self.engine.search_youtube(&trimmed, 8, &cfg).await
+                        }
                         SearchSource::Music => search_music_catalog(&trimmed, 8, &cfg).await,
                         SearchSource::Local => Ok(Vec::new()),
                     }
@@ -629,6 +727,7 @@ where
                 Some(ref r) if r.is_collection() || matches!(r, ExternalMusicResource::SpotifyShortLink(_))
             );
         if should_expand {
+            let job_id = self.begin_loading_job(LoadingPhase::FetchingPlaylist).await;
             let cfg = self.config.read().await.clone();
             match self.engine.inspect_url(&url, &cfg).await {
                 Ok(tracks) if !tracks.is_empty() => {
@@ -637,6 +736,7 @@ where
                         .load(std::sync::atomic::Ordering::SeqCst)
                         != enqueue_gen
                     {
+                        self.end_loading_job(job_id).await;
                         return;
                     }
                     self.handle_enqueue_tracks(
@@ -644,12 +744,16 @@ where
                         options,
                         start_immediately,
                         force_redownload,
+                        Some(job_id),
                     )
                     .await;
                     return;
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    self.end_loading_job(job_id).await;
+                }
                 Err(err) => {
+                    self.end_loading_job(job_id).await;
                     self.emit(EngineEvent::Notice {
                         level: NoticeLevel::Error,
                         message: format!("Playlist expansion failed: {err}"),
@@ -668,8 +772,14 @@ where
             duration_secs: None,
             filesize_approx: None,
         };
-        self.handle_enqueue_tracks(vec![track], options, start_immediately, force_redownload)
-            .await;
+        self.handle_enqueue_tracks(
+            vec![track],
+            options,
+            start_immediately,
+            force_redownload,
+            None,
+        )
+        .await;
     }
 
     async fn handle_enqueue_tracks(
@@ -678,14 +788,65 @@ where
         options: DownloadOptions,
         start_immediately: bool,
         force_redownload: bool,
+        existing_job_id: Option<u64>,
+    ) {
+        let total = tracks.len();
+        let job_id = match existing_job_id {
+            Some(id) => {
+                if total > 1 {
+                    self.update_loading_job(
+                        id,
+                        LoadingPhase::QueuingTracks {
+                            processed: 0,
+                            total,
+                        },
+                    )
+                    .await;
+                }
+                Some(id)
+            }
+            None if total > 1 => Some(
+                self.begin_loading_job(LoadingPhase::QueuingTracks {
+                    processed: 0,
+                    total,
+                })
+                .await,
+            ),
+            None => None,
+        };
+
+        Arc::clone(&self)
+            .handle_enqueue_tracks_inner(
+                tracks,
+                options,
+                start_immediately,
+                force_redownload,
+                job_id,
+            )
+            .await;
+
+        if let Some(id) = job_id {
+            self.end_loading_job(id).await;
+        }
+    }
+
+    async fn handle_enqueue_tracks_inner(
+        self: Arc<Self>,
+        tracks: Vec<ResolvedTrack>,
+        options: DownloadOptions,
+        start_immediately: bool,
+        force_redownload: bool,
+        loading_job_id: Option<u64>,
     ) {
         let enqueue_gen = self
             .queue_generation
             .load(std::sync::atomic::Ordering::SeqCst);
+        let total = tracks.len();
         let mut added: Vec<(i64, bool)> = Vec::new();
         let mut skipped = 0usize;
+        let mut last_progress_emit = Instant::now();
 
-        for track in tracks {
+        for (idx, track) in tracks.into_iter().enumerate() {
             if self
                 .queue_generation
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -701,6 +862,21 @@ where
                     .unwrap_or(false)
                 {
                     skipped += 1;
+                    if let Some(job_id) = loading_job_id
+                        && total > 1
+                        && (last_progress_emit.elapsed() >= Duration::from_millis(120)
+                            || idx + 1 == total)
+                    {
+                        last_progress_emit = Instant::now();
+                        self.update_loading_job(
+                            job_id,
+                            LoadingPhase::QueuingTracks {
+                                processed: idx + 1,
+                                total,
+                            },
+                        )
+                        .await;
+                    }
                     continue;
                 }
             }
@@ -734,6 +910,21 @@ where
                     })
                     .await;
                 }
+            }
+
+            if let Some(job_id) = loading_job_id
+                && total > 1
+                && (last_progress_emit.elapsed() >= Duration::from_millis(120) || idx + 1 == total)
+            {
+                last_progress_emit = Instant::now();
+                self.update_loading_job(
+                    job_id,
+                    LoadingPhase::QueuingTracks {
+                        processed: idx + 1,
+                        total,
+                    },
+                )
+                .await;
             }
         }
 
@@ -863,7 +1054,8 @@ where
             };
 
             if cancel.is_cancelled() {
-                this.finish_cancelled(id, &pause_requested, Vec::new()).await;
+                this.finish_cancelled(id, &pause_requested, Vec::new())
+                    .await;
                 return;
             }
 
@@ -945,7 +1137,8 @@ where
             }
 
             if cancel.is_cancelled() {
-                this.finish_cancelled(id, &pause_requested, Vec::new()).await;
+                this.finish_cancelled(id, &pause_requested, Vec::new())
+                    .await;
                 return;
             }
 
@@ -1230,7 +1423,10 @@ fn is_yt_dlp_stream_intermediate(file_name: &str, base_stem: &str) -> bool {
     if let Some(after_f) = rest.strip_prefix(".f")
         && let Some((fmt_id, _ext)) = after_f.split_once('.')
     {
-        return !fmt_id.is_empty() && fmt_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        return !fmt_id.is_empty()
+            && fmt_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-');
     }
     false
 }
@@ -1239,7 +1435,9 @@ fn strip_yt_dlp_format_suffix(stem: &str) -> &str {
     if let Some((prefix, suffix)) = stem.rsplit_once(".f")
         && !prefix.is_empty()
         && !suffix.is_empty()
-        && suffix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
     {
         return prefix;
     }
@@ -1419,11 +1617,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn summarizes_concurrent_playlist_loading_jobs() {
+        let mut jobs = HashMap::new();
+        assert!(!summarize_loading_jobs(&jobs).is_loading());
+
+        jobs.insert(1, LoadingPhase::FetchingPlaylist);
+        let fetching = summarize_loading_jobs(&jobs);
+        assert!(fetching.is_loading());
+        assert_eq!(fetching.active_jobs, 1);
+        assert_eq!(fetching.phase, Some(LoadingPhase::FetchingPlaylist));
+
+        jobs.insert(
+            2,
+            LoadingPhase::QueuingTracks {
+                processed: 120,
+                total: 400,
+            },
+        );
+        jobs.insert(
+            3,
+            LoadingPhase::QueuingTracks {
+                processed: 30,
+                total: 100,
+            },
+        );
+        let queuing = summarize_loading_jobs(&jobs);
+        assert!(queuing.is_loading());
+        assert_eq!(queuing.active_jobs, 3);
+        assert_eq!(
+            queuing.phase,
+            Some(LoadingPhase::QueuingTracks {
+                processed: 150,
+                total: 500,
+            })
+        );
+    }
+
+    #[test]
     fn cleans_up_cancelled_partial_files_without_touching_unrelated_files() {
-        let dir = std::env::temp_dir().join(format!(
-            "downtone-cancel-cleanup-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("downtone-cancel-cleanup-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
 
@@ -1465,10 +1698,8 @@ mod tests {
 
     #[test]
     fn sweeps_unfinished_download_artifacts_recursively() {
-        let dir = std::env::temp_dir().join(format!(
-            "downtone-sweep-unfinished-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("downtone-sweep-unfinished-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let audio_dir = dir.join("Audio");
         let video_dir = dir.join("Video");

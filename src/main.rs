@@ -700,6 +700,14 @@ mod i18n_tests {
         assert_eq!(rust_i18n::t!("header.new_download"), "New Download");
         assert_eq!(rust_i18n::t!("header.active_count", count = 3), "3 active");
         assert_eq!(
+            rust_i18n::t!("header.loading_playlist"),
+            "Loading playlist..."
+        );
+        assert_eq!(
+            rust_i18n::t!("header.queuing_tracks", current = 12, total = 400),
+            "Adding 12/400..."
+        );
+        assert_eq!(
             rust_i18n::t!("sidebar.media_breakdown", audio = 4, video = 2),
             "4 audio · 2 video"
         );
@@ -750,6 +758,14 @@ mod i18n_tests {
         assert_eq!(rust_i18n::t!("nav.dashboard"), "Letöltések");
         assert_eq!(rust_i18n::t!("header.new_download"), "Új letöltés");
         assert_eq!(rust_i18n::t!("header.active_count", count = 3), "3 aktív");
+        assert_eq!(
+            rust_i18n::t!("header.loading_playlist"),
+            "Lejátszási lista betöltése..."
+        );
+        assert_eq!(
+            rust_i18n::t!("header.queuing_tracks", current = 12, total = 400),
+            "Hozzáadás: 12/400..."
+        );
         assert_eq!(
             rust_i18n::t!("sidebar.media_breakdown", audio = 4, video = 2),
             "4 hang · 2 videó"

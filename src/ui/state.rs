@@ -10,7 +10,7 @@ use crate::core::models::{
     VideoQuality,
 };
 use crate::core::service::{
-    EngineCommand, EngineEvent, NoticeLevel, OrchestratorHandle, SecretPassword,
+    EngineCommand, EngineEvent, NoticeLevel, OrchestratorHandle, QueueLoadingState, SecretPassword,
 };
 use crate::core::updater::UpdateInfo;
 use crate::ui::theme::apply_theme;
@@ -190,6 +190,7 @@ pub struct AppStore {
 
     pub active_download_count: usize,
     pub total_speed_bps: f64,
+    pub queue_loading: QueueLoadingState,
     download_metrics: HashMap<i64, DownloadMetricsTracker>,
 
     pub batch_preset: DownloadOptions,
@@ -267,6 +268,7 @@ impl AppStore {
             storage: StorageStats::default(),
             active_download_count: 0,
             total_speed_bps: 0.0,
+            queue_loading: QueueLoadingState::default(),
             download_metrics: HashMap::new(),
             batch_preset,
             playlist_preview: PlaylistPreviewState::default(),
@@ -569,6 +571,9 @@ impl AppStore {
             } => {
                 self.active_download_count = active_count;
                 self.total_speed_bps = total_speed_bps;
+            }
+            EngineEvent::LoadingStateChanged(state) => {
+                self.queue_loading = state;
             }
             EngineEvent::PlaylistInspected { source_url, tracks } => {
                 self.playlist_preview.loading = false;

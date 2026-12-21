@@ -25,6 +25,8 @@ header:
   new_download: "New Download"
   idle: "Idle"
   active_count: "%{count} active"
+  loading_playlist: "Loading playlist..."
+  queuing_tracks: "Adding %{current}/%{total}..."
 
 sidebar:
   storage_title: "Local Storage"

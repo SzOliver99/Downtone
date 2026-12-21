@@ -4,18 +4,20 @@ use gpui_kit::{
         ActiveTheme, Icon, IconName, Sizable,
         button::{Button, ButtonVariants},
         input::{Input, InputState},
+        spinner::Spinner,
     },
     prelude::FluentBuilder,
     *,
 };
 
 use crate::core::models::{ByteFormat, DurationFormat, MediaKind, SearchSource};
+use crate::core::service::LoadingPhase;
 use crate::ui::components::new_download_modal::open_new_download_modal;
 use crate::ui::motion::{PANEL_ENTRANCE_MS, fade_in, fade_slide_in, pulse_opacity};
 use crate::ui::state::AppStore;
 
 /// Renders the sticky top bar matching cURLFetch: sidebar toggle, global search input with
-/// a pixel-matched floating dropdown directly underneath it, live bandwidth status pill,
+/// a pixel-matched floating dropdown directly underneath it, live bandwidth/loading status pill,
 /// and `+ New Download` primary CTA.
 pub fn render_header(
     store_entity: &Entity<AppStore>,
@@ -26,6 +28,7 @@ pub fn render_header(
     let collapsed = store.sidebar_collapsed;
     let active_count = store.active_download_count;
     let total_speed_bps = store.total_speed_bps;
+    let queue_loading = store.queue_loading.clone();
 
     let theme = cx.theme();
     let bg = theme.colors.background;
@@ -34,12 +37,60 @@ pub fn render_header(
     let muted_fg = theme.colors.muted_foreground;
     let fg = theme.colors.foreground;
     let success = theme.colors.success;
+    let accent = theme.colors.sidebar_primary;
 
     let toggle_store = store_entity.clone();
     let modal_store = store_entity.clone();
     let dropdown_panel = render_search_dropdown_panel(store_entity, cx);
 
-    let speed_pill: AnyElement = if active_count > 0 {
+    let speed_pill: AnyElement = if queue_loading.is_loading() {
+        let loading_label = match &queue_loading.phase {
+            Some(LoadingPhase::QueuingTracks { processed, total }) if *total > 1 => {
+                rust_i18n::t!("header.queuing_tracks", current = processed, total = total)
+                    .to_string()
+            }
+            _ => rust_i18n::t!("header.loading_playlist").to_string(),
+        };
+        let pill_text = if active_count > 0 {
+            if total_speed_bps > 0.0 {
+                format!(
+                    "{loading_label} · {} · {}",
+                    rust_i18n::t!("header.active_count", count = active_count),
+                    total_speed_bps.format_speed()
+                )
+            } else {
+                format!(
+                    "{loading_label} · {}",
+                    rust_i18n::t!("header.active_count", count = active_count)
+                )
+            }
+        } else {
+            loading_label
+        };
+        fade_in(
+            div()
+                .px_3()
+                .h(px(30.0))
+                .rounded(px(999.0))
+                .bg(muted)
+                .border_1()
+                .border_color(accent.opacity(0.55))
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(Spinner::new().xsmall().color(accent))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(fg)
+                        .child(pill_text),
+                ),
+            "header-pill-loading",
+            PANEL_ENTRANCE_MS,
+        )
+        .into_any_element()
+    } else if active_count > 0 {
         let speed_text = if total_speed_bps > 0.0 {
             format!(
                 "{} · {}",
@@ -183,7 +234,7 @@ pub fn render_header(
                 ),
         )
         .child(
-            // Right: Live Bandwidth Pill + Primary CTA
+            // Right: Live Status/Loading Pill + Primary CTA
             div()
                 .flex()
                 .items_center()
@@ -437,15 +488,17 @@ fn render_search_dropdown_panel(store_entity: &Entity<AppStore>, cx: &App) -> Op
                                 .rounded(px(6.0))
                                 .icon(Icon::new(AssetIcon::AudioLines))
                                 .label(rust_i18n::t!("modal.mode_audio").to_string())
-                                .on_click(move |_ev, _window, cx| {
-                                    audio_store.update(cx, |s, cx| {
-                                        s.queue_search_result(
-                                            track_audio.clone(),
-                                            MediaKind::Audio,
-                                            cx,
-                                        );
-                                    });
-                                }),
+                                .on_click(
+                                    move |_ev, _window, cx| {
+                                        audio_store.update(cx, |s, cx| {
+                                            s.queue_search_result(
+                                                track_audio.clone(),
+                                                MediaKind::Audio,
+                                                cx,
+                                            );
+                                        });
+                                    },
+                                ),
                             )
                             .when(source == SearchSource::YouTube, |d| {
                                 d.child(
@@ -458,15 +511,17 @@ fn render_search_dropdown_panel(store_entity: &Entity<AppStore>, cx: &App) -> Op
                                     .rounded(px(6.0))
                                     .icon(Icon::new(IconName::Play))
                                     .label(rust_i18n::t!("modal.mode_video").to_string())
-                                    .on_click(move |_ev, _window, cx| {
-                                        video_store.update(cx, |s, cx| {
-                                            s.queue_search_result(
-                                                track_video.clone(),
-                                                MediaKind::Video,
-                                                cx,
-                                            );
-                                        });
-                                    }),
+                                    .on_click(
+                                        move |_ev, _window, cx| {
+                                            video_store.update(cx, |s, cx| {
+                                                s.queue_search_result(
+                                                    track_video.clone(),
+                                                    MediaKind::Video,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ),
                                 )
                             }),
                     )
@@ -549,10 +604,7 @@ fn render_search_dropdown_panel(store_entity: &Entity<AppStore>, cx: &App) -> Op
                                     .gap_2()
                                     .when(!status_text.is_empty(), |d| {
                                         d.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(muted_fg)
-                                                .child(status_text),
+                                            div().text_xs().text_color(muted_fg).child(status_text),
                                         )
                                     })
                                     .child(

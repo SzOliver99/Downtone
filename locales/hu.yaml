@@ -25,6 +25,8 @@ header:
   new_download: "Új letöltés"
   idle: "Tétlen"
   active_count: "%{count} aktív"
+  loading_playlist: "Lejátszási lista betöltése..."
+  queuing_tracks: "Hozzáadás: %{current}/%{total}..."
 
 sidebar:
   storage_title: "Helyi tárhely"
