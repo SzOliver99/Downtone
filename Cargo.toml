@@ -51,8 +51,8 @@ windows = { version = "0.62", features = [
 winresource = "0.1"
 
 [profile.release]
+# Thin LTO optimizes across default parallel codegen units without serializing LLVM on 1 core.
 lto = "thin"
-codegen-units = 1
 strip = "symbols"
 
 [package.metadata.i18n]
