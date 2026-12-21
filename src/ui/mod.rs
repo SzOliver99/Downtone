@@ -1,6 +1,7 @@
 pub mod components;
 pub mod motion;
 pub mod pages;
+pub mod platform_drop;
 pub mod state;
 pub mod theme;
 

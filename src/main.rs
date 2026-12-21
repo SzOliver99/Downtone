@@ -20,11 +20,13 @@ use gpui_kit::{
 };
 
 use crate::core::config::{AppConfig, ConfigStore, TomlConfigStore};
+use crate::core::drop::{extract_urls_from_paths, extract_urls_from_text, format_drop_preview};
 use crate::core::engine::YtDlpEngine;
 use crate::core::installer::SystemProvisioner;
 use crate::core::models::SearchSource;
 use crate::core::service::{DownloadOrchestrator, OrchestratorHandle};
 use crate::core::storage::SqliteStorage;
+use crate::ui::components::drop_overlay::render_drop_overlay;
 use crate::ui::components::header::render_header;
 use crate::ui::components::sidebar::render_sidebar;
 use crate::ui::components::titlebar::render_custom_titlebar;
@@ -34,6 +36,9 @@ use crate::ui::pages::batch_import::render_batch_import;
 use crate::ui::pages::dashboard::render_dashboard;
 use crate::ui::pages::library::render_library;
 use crate::ui::pages::settings::render_settings;
+use crate::ui::platform_drop::{
+    PlatformDropEvent, PlatformDropGuard, install_platform_drop_target,
+};
 use crate::ui::state::{AppRoute, AppStore};
 use crate::ui::theme::apply_theme;
 
@@ -108,6 +113,7 @@ struct AppShell {
     concurrency_slider: Entity<SliderState>,
     last_locale: String,
     last_search_source: SearchSource,
+    _drop_guard: Option<PlatformDropGuard>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -173,10 +179,68 @@ impl AppShell {
 
         let mut subscriptions = Vec::new();
 
+        // Install native OS drag-and-drop hook (accepts browser URL drags directly on Windows)
+        let drop_guard = if let Some((guard, rx)) = install_platform_drop_target(window) {
+            let weak_store = store.downgrade();
+            cx.spawn(async move |_weak_self, cx| {
+                while let Ok(event) = rx.recv().await {
+                    let updated = weak_store.update(cx, |s, cx| match event {
+                        PlatformDropEvent::Hover { count, preview } => {
+                            s.set_drop_hover(count, preview, cx);
+                        }
+                        PlatformDropEvent::Leave => {
+                            s.clear_drop_hover(cx);
+                        }
+                        PlatformDropEvent::Drop { urls } => {
+                            s.enqueue_dropped_urls(urls, cx);
+                        }
+                    });
+                    if updated.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            Some(guard)
+        } else {
+            None
+        };
+
         // Re-render shell whenever AppStore updates
         subscriptions.push(cx.observe(&store, |_this, _store, cx| {
             cx.notify();
         }));
+
+        // Global Ctrl+V / Cmd+V quick-paste: when no input is focused, paste a link straight into the queue
+        {
+            let store_h = store.clone();
+            let main_window = window.window_handle();
+            subscriptions.push(cx.observe_keystrokes(move |_this, event, window, cx| {
+                if window.window_handle() != main_window
+                    || event.action.is_some()
+                    || window.focused(cx).is_some()
+                {
+                    return;
+                }
+                let ks = &event.keystroke;
+                let primary_mod = if cfg!(target_os = "macos") {
+                    ks.modifiers.platform && !ks.modifiers.control
+                } else {
+                    ks.modifiers.control && !ks.modifiers.platform
+                };
+                if primary_mod
+                    && !ks.modifiers.alt
+                    && !ks.modifiers.shift
+                    && ks.key.eq_ignore_ascii_case("v")
+                    && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                {
+                    let urls = extract_urls_from_text(&text);
+                    if !urls.is_empty() {
+                        store_h.update(cx, |s, cx| s.enqueue_dropped_urls(urls, cx));
+                    }
+                }
+            }));
+        }
 
         // Wire global search input -> AppStore (live 500ms debounced online search or local filter)
         {
@@ -309,6 +373,7 @@ impl AppShell {
             concurrency_slider,
             last_locale,
             last_search_source: SearchSource::YouTube,
+            _drop_guard: drop_guard,
             _subscriptions: subscriptions,
         }
     }
@@ -462,6 +527,9 @@ impl Render for AppShell {
         let drag_move_store = self.store.clone();
         let drag_end_store = self.store.clone();
         let search_dismiss_store = self.store.clone();
+        let file_hover_store = self.store.clone();
+        let file_exit_store = self.store.clone();
+        let file_drop_store = self.store.clone();
 
         div()
             .relative()
@@ -471,6 +539,24 @@ impl Render for AppShell {
             .bg(bg)
             .text_color(fg)
             .overflow_hidden()
+            .on_drag_move::<ExternalPaths>(move |ev, _window, cx| {
+                if file_hover_store.read(cx).drop_overlay.active {
+                    return;
+                }
+                let urls = extract_urls_from_paths(ev.drag(cx).paths());
+                if !urls.is_empty() {
+                    let count = urls.len();
+                    let preview = format_drop_preview(&urls);
+                    file_hover_store.update(cx, |s, cx| s.set_drop_hover(count, preview, cx));
+                }
+            })
+            .on_file_drop_exit(move |_ev, _window, cx| {
+                file_exit_store.update(cx, |s, cx| s.clear_drop_hover(cx));
+            })
+            .on_drop::<ExternalPaths>(move |paths, _window, cx| {
+                let urls = extract_urls_from_paths(paths.paths());
+                file_drop_store.update(cx, |s, cx| s.enqueue_dropped_urls(urls, cx));
+            })
             .when(is_search_open, |d| {
                 d.on_mouse_down(MouseButton::Left, move |_ev, _window, cx| {
                     search_dismiss_store.update(cx, |s, cx| s.close_search_dropdown(cx));
@@ -514,6 +600,9 @@ impl Render for AppShell {
             )
             .when_some(render_toast_overlay(&self.store, cx), |d, toasts| {
                 d.child(toasts)
+            })
+            .when_some(render_drop_overlay(&self.store, cx), |d, overlay| {
+                d.child(overlay)
             })
     }
 }
@@ -647,6 +736,15 @@ mod i18n_tests {
             rust_i18n::t!("header.search_results_count", count = 8),
             "8 results"
         );
+        assert_eq!(rust_i18n::t!("drop.title"), "Drop link to add to queue");
+        assert_eq!(
+            rust_i18n::t!("drop.title_many", count = 3),
+            "Drop 3 links to add to queue"
+        );
+        assert_eq!(
+            rust_i18n::t!("toast.drop_no_valid_url"),
+            "No valid media link found in dropped item."
+        );
 
         rust_i18n::set_locale("hu");
         assert_eq!(rust_i18n::t!("nav.dashboard"), "Letöltések");
@@ -692,6 +790,18 @@ mod i18n_tests {
             rust_i18n::t!("header.search_results_count", count = 8),
             "8 találat"
         );
+        assert_eq!(
+            rust_i18n::t!("drop.title"),
+            "Húzd ide a linket a sorba állításhoz"
+        );
+        assert_eq!(
+            rust_i18n::t!("drop.title_many", count = 3),
+            "3 link hozzáadása a sorhoz"
+        );
+        assert_eq!(
+            rust_i18n::t!("toast.drop_no_valid_url"),
+            "Nem található érvényes média link a behúzott elemben."
+        );
 
         rust_i18n::set_locale("en");
     }
@@ -720,6 +830,7 @@ mod cli_and_asset_tests {
         for path in [
             "icons/audio-waveform.svg",
             "icons/audio-lines.svg",
+            "icons/link.svg",
             "icons/play.svg",
             "icons/pause.svg",
             "icons/hard-drive.svg",

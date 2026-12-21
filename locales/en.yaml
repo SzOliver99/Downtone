@@ -41,7 +41,7 @@ dashboard:
   pause_all: "Pause All"
   clear_queue: "Clear Queue"
   empty_title: "Your download queue is empty"
-  empty_desc: "Paste any YouTube, Spotify, Apple Music, Deezer, SoundCloud, or media URL using New Download or Batch & Playlists to start."
+  empty_desc: "Drag & drop a link here, press Ctrl+V, or use New Download / Batch & Playlists to start."
   col_media: "Media"
   col_format: "Format"
   col_progress: "Progress & Speed"
@@ -189,6 +189,11 @@ settings:
   saved_toast: "Settings saved successfully."
   reverted_toast: "Unsaved changes reverted."
 
+drop:
+  title: "Drop link to add to queue"
+  title_many: "Drop %{count} links to add to queue"
+  subtitle: "Release to queue with your default download settings"
+
 update:
   available_title: "Update available (v%{version})"
   available_desc: "Click to download and install the latest version automatically."
@@ -201,6 +206,7 @@ toast:
   queued_single: "Added to download queue."
   queued_many: "Added %{count} items to the download queue."
   duplicate_skipped: "Skipped %{count} item(s) already in queue or library."
+  drop_no_valid_url: "No valid media link found in dropped item."
   download_completed: "Finished downloading: %{title}"
   download_failed: "Download failed: %{title}"
   tool_installed: "%{tool} is ready!"

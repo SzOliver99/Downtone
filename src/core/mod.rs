@@ -1,4 +1,5 @@
 pub mod config;
+pub mod drop;
 pub mod engine;
 pub mod installer;
 pub mod models;

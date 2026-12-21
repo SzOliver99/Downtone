@@ -55,6 +55,14 @@ pub struct OnlineSearchState {
     pub error: Option<String>,
 }
 
+/// Visual drag-and-drop hover state displayed by `drop_overlay`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DropOverlayState {
+    pub active: bool,
+    pub count: usize,
+    pub preview: String,
+}
+
 /// A single in-app toast notification supporting click actions, auto-hide, and swipe-to-dismiss.
 #[derive(Debug, Clone)]
 pub struct ToastItem {
@@ -139,7 +147,8 @@ impl DownloadMetricsTracker {
             _ => reported_eta_secs.or(self.last_eta_secs),
         };
 
-        let should_refresh_eta = match (self.last_eta_secs, self.last_eta_updated_at, computed_eta) {
+        let should_refresh_eta = match (self.last_eta_secs, self.last_eta_updated_at, computed_eta)
+        {
             (_, _, None) => false,
             (None, _, Some(_)) => true,
             (_, _, Some(0)) => true,
@@ -190,6 +199,9 @@ pub struct AppStore {
     pub available_update: Option<UpdateInfo>,
     pub updating_app: bool,
     pub should_quit_for_update: bool,
+
+    /// Active drag-and-drop overlay state rendered by `drop_overlay`.
+    pub drop_overlay: DropOverlayState,
 
     /// Active draggable toast notifications rendered by `toast_overlay`.
     pub toasts: Vec<ToastItem>,
@@ -261,6 +273,7 @@ impl AppStore {
             available_update: None,
             updating_app: false,
             should_quit_for_update: false,
+            drop_overlay: DropOverlayState::default(),
             toasts: Vec::new(),
             next_toast_id: 1,
             toast_drag: ToastDragState::default(),
@@ -370,6 +383,70 @@ impl AppStore {
         }
     }
 
+    pub fn set_drop_hover(&mut self, count: usize, preview: String, cx: &mut Context<Self>) {
+        if self.drop_overlay.active
+            && self.drop_overlay.count == count
+            && self.drop_overlay.preview == preview
+        {
+            return;
+        }
+        self.drop_overlay = DropOverlayState {
+            active: true,
+            count,
+            preview,
+        };
+        cx.notify();
+    }
+
+    pub fn clear_drop_hover(&mut self, cx: &mut Context<Self>) {
+        if self.drop_overlay.active {
+            self.drop_overlay = DropOverlayState::default();
+            cx.notify();
+        }
+    }
+
+    pub fn enqueue_dropped_urls(&mut self, urls: Vec<String>, cx: &mut Context<Self>) {
+        self.drop_overlay = DropOverlayState::default();
+        if urls.is_empty() {
+            self.push_toast(
+                NoticeLevel::Warning,
+                None,
+                rust_i18n::t!("toast.drop_no_valid_url").to_string(),
+                true,
+                None,
+                cx,
+            );
+            return;
+        }
+
+        let options = self
+            .config
+            .default_options_for(self.config.default_media_kind);
+        let start_immediately = self.config.auto_start_downloads;
+
+        if urls.len() <= 5 {
+            // Route small drops through `EnqueueUrl` so YouTube playlists, Spotify tracks/albums/
+            // playlists/short links, Apple Music, and Deezer links auto-expand in the orchestrator.
+            for raw_url in urls {
+                self.orchestrator.send(EngineCommand::EnqueueUrl {
+                    raw_url,
+                    options: options.clone(),
+                    start_immediately,
+                    force_redownload: false,
+                });
+            }
+        } else {
+            self.orchestrator.send(EngineCommand::EnqueueBulkUrls {
+                raw_block: urls.join("\n"),
+                options,
+                start_immediately,
+            });
+        }
+
+        self.set_route(AppRoute::Dashboard, cx);
+        cx.notify();
+    }
+
     pub fn install_available_update(&mut self, cx: &mut Context<Self>) {
         if self.updating_app {
             return;
@@ -461,7 +538,8 @@ impl AppStore {
                     .filter(|q| q.status == QueueStatus::Downloading)
                     .map(|q| q.id)
                     .collect();
-                self.download_metrics.retain(|id, _| active_ids.contains(id));
+                self.download_metrics
+                    .retain(|id, _| active_ids.contains(id));
             }
             EngineEvent::HistoryUpdated(entries) => {
                 self.history = entries;

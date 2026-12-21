@@ -1406,6 +1406,7 @@ dependencies = [
  "dirs 6.0.0",
  "gpui-kit",
  "open",
+ "raw-window-handle",
  "regex",
  "rfd",
  "rust-i18n 3.1.5",
@@ -1419,6 +1420,8 @@ dependencies = [
  "toml 0.8.23",
  "url",
  "which 7.0.3",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
  "winresource",
 ]
 

@@ -41,7 +41,7 @@ dashboard:
   pause_all: "Összes szüneteltetése"
   clear_queue: "Sor ürítése"
   empty_title: "A letöltési sor üres"
-  empty_desc: "Illessz be YouTube, Spotify, Apple Music, Deezer, SoundCloud vagy más média URL-t az Új letöltés vagy Kötegelt import gombbal."
+  empty_desc: "Húzz ide egy linket, nyomj Ctrl+V-t, vagy használd az Új letöltés / Kötegelt import gombot."
   col_media: "Média"
   col_format: "Formátum"
   col_progress: "Folyamat és Sebesség"
@@ -189,6 +189,11 @@ settings:
   saved_toast: "Beállítások sikeresen mentve."
   reverted_toast: "Nem mentett módosítások visszaállítva."
 
+drop:
+  title: "Húzd ide a linket a sorba állításhoz"
+  title_many: "%{count} link hozzáadása a sorhoz"
+  subtitle: "Engedd el az alapértelmezett letöltési beállításokkal való hozzáadáshoz"
+
 update:
   available_title: "Frissítés érhető el (v%{version})"
   available_desc: "Kattints ide a legújabb verzió automatikus letöltéséhez és telepítéséhez."
@@ -201,10 +206,11 @@ toast:
   queued_single: "Hozzáadva a letöltési sorhoz."
   queued_many: "%{count} elem hozzáadva a letöltési sorhoz."
   duplicate_skipped: "%{count} már létező elem kihagyva."
+  drop_no_valid_url: "Nem található érvényes média link a behúzott elemben."
   download_completed: "Letöltés kész: %{title}"
   download_failed: "Letöltés sikertelen: %{title}"
   tool_installed: "%{tool} készen áll!"
   tool_restart_required: "A(z) %{tool} telepítve lett. Indítsd újra a Downtone-t a használatához."
-  tool_failed: "%{tool} telepítése sikertelen: %{error}"
+  tool_failed: "A(z) %{tool} telepítése sikertelen: %{error}"
   playlist_loaded: "%{count} elem betöltve a listából."
   playlist_empty: "Nem található letölthető elem ezen a linken."
