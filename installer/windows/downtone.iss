@@ -2,8 +2,6 @@
 ; Build via: installer\windows\build-installer.ps1
 ; Or directly:
 ;   ISCC.exe /DAppVersion=0.1.0 installer\windows\downtone.iss
-; Optional bundled yt-dlp + ffmpeg:
-;   ISCC.exe /DAppVersion=0.1.0 /DBundleTools=1 installer\windows\downtone.iss
 
 #ifndef AppVersion
   #define AppVersion "0.1.0"
@@ -35,11 +33,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog commandline
 OutputDir={#OutputDir}
-#ifdef BundleTools
-OutputBaseFilename=Downtone-Setup-{#AppVersion}-x64-full
-#else
 OutputBaseFilename=Downtone-Setup-{#AppVersion}-x64
-#endif
 SetupIconFile=..\..\assets\icons\downtone.ico
 UninstallDisplayIcon={app}\{#AppExeName}
 UninstallDisplayName={#AppName}
@@ -67,9 +61,6 @@ Name: "addtopath"; Description: "{cm:AddToPath}"; GroupDescription: "{cm:Additio
 
 [Files]
 Source: "{#SourceBinary}"; DestDir: "{app}"; Flags: ignoreversion
-#ifdef BundleTools
-Source: "staging\bin\*"; DestDir: "{app}\bin"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
-#endif
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\{#AppExeName}"

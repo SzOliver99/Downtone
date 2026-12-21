@@ -19,10 +19,6 @@ on:
         type: string
         required: false
         default: ""
-      bundle_tools:
-        description: "Bundle yt-dlp.exe & ffmpeg.exe inside the installer"
-        type: boolean
-        default: true
 
 permissions:
   contents: write
@@ -69,15 +65,12 @@ jobs:
             throw "Release tag '$tag' must be a valid SemVer version (e.g. v0.1.1 or v0.2.0-beta.1)"
           }
 
-          $toolsMonth = (Get-Date).ToUniversalTime().ToString("yyyy-MM")
-
-          Write-Host "CargoVersion: $cargoVersion | ReleaseVersion: $releaseVersion | Tag: $tag | Publish: $publish | Prerelease: $prerelease | ToolsCache: $toolsMonth"
+          Write-Host "CargoVersion: $cargoVersion | ReleaseVersion: $releaseVersion | Tag: $tag | Publish: $publish | Prerelease: $prerelease"
           "cargo_version=$cargoVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "version=$releaseVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "publish=$publish" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "prerelease=$prerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "tools_month=$toolsMonth" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -142,23 +135,10 @@ jobs:
             choco install innosetup -y --no-progress
           }
 
-      - name: Cache bundled yt-dlp & ffmpeg binaries
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.bundle_tools }}
-        uses: actions/cache@v4
-        with:
-          path: installer/windows/tools-cache
-          key: windows-bundled-tools-${{ steps.release_meta.outputs.tools_month }}
-
-      - name: Build lightweight installer (no bundled tools)
+      - name: Build Windows installer and portable ZIP
         shell: pwsh
         run: |
           .\installer\windows\build-installer.ps1 -SkipCargoBuild -Version "${{ steps.release_meta.outputs.version }}"
-
-      - name: Build full installer (with bundled yt-dlp.exe & ffmpeg.exe)
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.bundle_tools }}
-        shell: pwsh
-        run: |
-          .\installer\windows\build-installer.ps1 -SkipCargoBuild -BundleTools -Version "${{ steps.release_meta.outputs.version }}" -ToolsCacheDir installer\windows\tools-cache
 
       - name: Generate SHA256 checksums
         shell: pwsh
