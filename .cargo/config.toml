@@ -1,0 +1,7 @@
+# Statically link the MSVC C runtime (vcruntime) into Windows builds so downtone.exe
+# runs out-of-the-box on fresh Windows machines without requiring the Visual C++ Redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
